@@ -3,3 +3,7 @@
 *.dSYM
 .*.swp
 a.out
+
+# Ignore all dotfiles and dotdirectories
+.*
+!/.gitignore
