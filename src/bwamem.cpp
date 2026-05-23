@@ -1172,6 +1172,92 @@ int mem_kernel2_core(FMI_search *fmi,
     return 1;
 }
 
+/* Combined BWT+ALN worker: processes BWT/SMEM seed generation and SW extension
+ * in a single call, eliminating the barrier between worker_bwt and worker_aln.
+ * Used for both SE and PE pipelines. */
+static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
+{
+    worker_t *w = (worker_t*) data;
+    int seedBufSz = w->seedBufSize;
+    int memSize = w->nreads;
+
+    if (batch_size < BATCH_SIZE) {
+        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
+    }
+
+    // Phase 1: BWT/SMEM seed generation
+    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
+    mem_kernel1_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
+                     seedBufSz,
+                     &(w->mmc),
+                     tid);
+    printf_(VER, "4. Done mem_kernel1_core....\n");
+
+    // Phase 2: SW extension (immediately after BWT, no global barrier)
+    printf_(VER, "11. Calling mem_kernel2_core..\n");
+    mem_kernel2_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     w->regs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     &w->mmc,
+                     w->ref_string,
+                     tid);
+    printf_(VER, "11. Done mem_kernel2_core....\n");
+}
+
+/* Combined BWT+ALN+SAM worker for SE reads.
+ * Eliminates ALL barriers: BWT → ALN → SAM in a single kt_for call.
+ * Only safe for SE mode (no cross-read dependencies). */
+static void worker_bwt_aln_sam(void *data, int seq_id, int batch_size, int tid)
+{
+    // First do BWT+ALN (reuse the merged worker)
+    worker_bwt_aln(data, seq_id, batch_size, tid);
+
+    // Then do SAM output for SE reads
+    worker_t *w = (worker_t*) data;
+    for (int i = seq_id; i < seq_id + batch_size; i++)
+    {
+        mem_mark_primary_se(w->opt, w->regs[i].n,
+                            w->regs[i].a,
+                            w->n_processed + i);
+#if V17
+        if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
+#endif
+        mem_reg2sam(w->opt, w->fmi->idx->bns, w->fmi->idx->pac, &w->seqs[i],
+                    &w->regs[i], 0, 0);
+        free(w->regs[i].a);
+    }
+}
+
+/* Original worker_bwt preserved for reference, no longer called directly */
+static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
+{
+    worker_t *w = (worker_t*) data;
+    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
+    int seedBufSz = w->seedBufSize;
+
+    int memSize = w->nreads;
+    if (batch_size < BATCH_SIZE) {
+        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
+    }
+
+    mem_kernel1_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
+                     seedBufSz,
+                     &(w->mmc),
+                     tid);
+    printf_(VER, "4. Done mem_kernel1_core....\n");
+}
+
+/* Original worker_aln preserved for reference, no longer called directly */
 static void worker_aln(void *data, int seq_id, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
@@ -1186,31 +1272,6 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
                      w->ref_string,
                      tid);
     printf_(VER, "11. Done mem_kernel2_core....\n");
-
-}
-
-/* Kernel, called by threads */
-static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
-{
-    worker_t *w = (worker_t*) data;
-    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
-    int seedBufSz = w->seedBufSize;
-
-    int memSize = w->nreads;
-    if (batch_size < BATCH_SIZE) {
-        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
-        // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
-    }
-
-    mem_kernel1_core(w->fmi, w->opt,
-                     w->seqs + seq_id,
-                     batch_size,
-                     w->chain_ar + seq_id,
-                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
-                     seedBufSz,
-                     &(w->mmc),
-                     tid);
-    printf_(VER, "4. Done mem_kernel1_core....\n");
 }
 
 int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
@@ -1353,35 +1414,35 @@ void mem_process_seqs(mem_opt_t *opt,
     //int n_ = (opt->flag & MEM_F_PE) ? n : n;   // this requires n%2==0
     int n_ = n;
 
-    uint64_t tim = __rdtsc();
-    fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt\n");
+    if (opt->flag & MEM_F_PE) {
+        // PE mode: BWT+ALN merged (1 barrier) → insert-size inference → SAM (1 barrier)
+        // Reduces from 3 barriers to 2 barriers
+        uint64_t tim = __rdtsc();
+        fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt_aln\n");
+        kt_for(worker_bwt_aln, &w, n_); // SMEMs + BSW in one pass
+        tprof[WORKER10][0] += __rdtsc() - tim;
 
-    kt_for(worker_bwt, &w, n_); // SMEMs (+SAL)
-
-    fprintf(stderr, "[0000] 2. Calling kt_for - worker_aln\n");
-
-    kt_for(worker_aln, &w, n_); // BSW
-    tprof[WORKER10][0] += __rdtsc() - tim;
-
-
-    // PAIRED_END
-    if (opt->flag & MEM_F_PE) { // infer insert sizes if not provided
+        // PE insert size inference still needs all regs (barrier required)
         if (pes0)
-            memcpy_bwamem(pes, 4 * sizeof(mem_pestat_t), pes0, 4 * sizeof(mem_pestat_t), __FILE__, __LINE__); // if pes0 != NULL, set the insert-size
-                                                         // distribution as pes0
+            memcpy_bwamem(pes, 4 * sizeof(mem_pestat_t), pes0, 4 * sizeof(mem_pestat_t), __FILE__, __LINE__);
         else {
             fprintf(stderr, "[0000] Inferring insert size distribution of PE reads from data, "
                     "l_pac: %ld, n: %d\n", w.fmi->idx->bns->l_pac, n);
-            mem_pestat(opt, w.fmi->idx->bns->l_pac, n, w.regs, pes); // otherwise, infer the insert size
-                                                         // distribution from data
+            mem_pestat(opt, w.fmi->idx->bns->l_pac, n, w.regs, pes);
         }
+
+        tim = __rdtsc();
+        fprintf(stderr, "[0000] 2. Calling kt_for - worker_sam\n");
+        kt_for(worker_sam, &w, n_);   // SAM (PE batch processing)
+        tprof[WORKER20][0] += __rdtsc() - tim;
+    } else {
+        // SE mode: BWT+ALN+SAM all merged (0 barriers)
+        // Single kt_for call eliminates all inter-thread synchronization
+        uint64_t tim = __rdtsc();
+        fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt_aln_sam (single-phase SE)\n");
+        kt_for(worker_bwt_aln_sam, &w, n_); // BWT → ALN → SAM, no barriers
+        tprof[WORKER10][0] += __rdtsc() - tim;
     }
-
-    tim = __rdtsc();
-    fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
-
-    kt_for(worker_sam, &w,  n_);   // SAM
-    tprof[WORKER20][0] += __rdtsc() - tim;
 
     fprintf(stderr, "\t[0000][ M::%s] Processed %d reads in %.3f "
             "CPU sec, %.3f real sec\n",
