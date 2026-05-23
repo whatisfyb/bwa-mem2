@@ -135,8 +135,8 @@ mem_opt_t *mem_opt_init()
     o->max_XA_hits_alt = 200;
     o->max_matesw = 50;
     o->mask_level_redun = 0.95;
-    o->min_chain_weight = 0;
-    o->max_chain_extend = 1<<30;
+    o->min_chain_weight = 38;   // 2 * min_seed_len, filter weak single-seed chains
+    o->max_chain_extend = 10;   // limit shadowed chain extensions per read (Kunpeng 64-core tuned)
     o->mapQ_coef_len = 50; o->mapQ_coef_fac = log(o->mapQ_coef_len);
     bwa_fill_scmat(o->a, o->b, o->mat);
     return o;
