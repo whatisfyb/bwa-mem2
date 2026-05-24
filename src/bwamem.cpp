@@ -2223,7 +2223,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                     int64_t rdist = s->rbeg > dedup_last_rbeg ? s->rbeg - dedup_last_rbeg : dedup_last_rbeg - s->rbeg;
                     int32_t qdist = s->qbeg > dedup_last_qbeg ? s->qbeg - dedup_last_qbeg : dedup_last_qbeg - s->qbeg;
                     // 如果ref和query位移都小于seed长度的一半，延伸区域重叠>75%
-                    if (rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
+                    if (0 && rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
                         // 跳过这个seed的SW计算，但仍创建alnreg记录（score=-1）
                         seeds_skipped++;
                         // 更新last seed（不更新，保持上一个有效seed的位置）
@@ -2239,7 +2239,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                     int64_t rdist = s->rbeg > dedup_last_rbeg ? s->rbeg - dedup_last_rbeg : dedup_last_rbeg - s->rbeg;
                     int32_t qdist = s->qbeg > dedup_last_qbeg ? s->qbeg - dedup_last_qbeg : dedup_last_qbeg - s->qbeg;
                     // 如果ref和query位移都小于seed长度的一半，延伸区域重叠>75%
-                    if (rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
+                    if (0 && rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
                         skip_sw = 1;
                         seeds_skipped++;
                     }
