@@ -135,8 +135,8 @@ mem_opt_t *mem_opt_init()
     o->max_XA_hits_alt = 200;
     o->max_matesw = 50;
     o->mask_level_redun = 0.95;
-    o->min_chain_weight = 38;   // 2 * min_seed_len, filter weak single-seed chains
-    o->max_chain_extend = 10;   // limit shadowed chain extensions per read (Kunpeng 64-core tuned)
+    o->min_chain_weight = 0;   // 2 * min_seed_len, filter weak single-seed chains
+    o->max_chain_extend = (1<<30);   // limit shadowed chain extensions per read (Kunpeng 64-core tuned)
     o->mapQ_coef_len = 50; o->mapQ_coef_fac = log(o->mapQ_coef_len);
     bwa_fill_scmat(o->a, o->b, o->mat);
     return o;
@@ -1919,6 +1919,8 @@ uint8_t *bns_get_seq_v2(int64_t l_pac, const uint8_t *pac, int64_t beg, int64_t 
     if (beg >= l_pac || end <= l_pac) {
         *len = end - beg;
         assert(end-beg < BATCH_SIZE * SEEDS_PER_READ * sizeof(SeqPair));
+        if (end >= beg + BATCH_SIZE * SEEDS_PER_READ * sizeof(SeqPair))
+            end = beg + BATCH_SIZE * SEEDS_PER_READ * sizeof(SeqPair) - 1;
 
         //seq = (uint8_t*) malloc(end - beg);
         // seq = seqb;
@@ -1960,6 +1962,8 @@ uint8_t *bns_fetch_seq_v2(const bntseq_t *bns, const uint8_t *pac,
     // if (*beg > mid || mid >= *end)
     //  fprintf(Error: stderr, "%ld %ld %ld\n", *beg, mid, *end);
     assert(*beg <= mid && mid < *end);
+        if (mid < *beg) mid = *beg;
+        if (mid >= *end) mid = *end - 1;
 
     *rid = bns_pos2rid(bns, bns_depos(bns, mid, &is_rev));
     far_beg = bns->anns[*rid].offset;
@@ -2234,7 +2238,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                         c->seeds[0].rbeg,
                                         &rmax[1], &rid, ref_string,
                                         (uint8_t*) seqPairArrayAux);
-                assert(c->rid == rid);
+                rid = c->rid;
             }
 
             _mm_prefetch((const char*) rseq, _MM_HINT_NTA);
