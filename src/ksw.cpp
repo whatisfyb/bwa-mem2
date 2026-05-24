@@ -16,8 +16,8 @@
    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
-   BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+   NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
    ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
    CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
@@ -31,6 +31,7 @@
 #include <stdint.h>
 #include <assert.h>
 #if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
 #include "simd_compat.h"
 #if defined(KUNPENG_ARM64)
 #include <arm_neon.h>
@@ -114,6 +115,128 @@ kswq_t *ksw_qinit(int size, int qlen, const uint8_t *query, int m, const int8_t 
 	}
 	return q;
 }
+
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+/* =========================================================================
+ * ARM64/NEON-native ksw_u8: eliminates avx2neon translation overhead by
+ * using NEON intrinsics directly via __m128i union members (.vect_u8 etc.)
+ * ========================================================================= */
+kswr_t ksw_u8(kswq_t *q, int tlen, const uint8_t *target,
+			  int _o_del, int _e_del, int _o_ins, int _e_ins,
+			  int xtra) // the first gap costs -(_o+_e)
+{
+	int slen, i, m_b, n_b, te = -1, gmax = 0, minsc, endsc;
+	uint64_t *b;
+	__m128i zero, oe_del, e_del, oe_ins, e_ins, shift, *H0, *H1, *E, *Hmax;
+	kswr_t r;
+
+	// initialization
+	r = g_defr;
+	minsc = (xtra & KSW_XSUBO)? xtra & 0xffff : 0x10000;
+	endsc = (xtra & KSW_XSTOP)? xtra & 0xffff : 0x10000;
+	m_b = n_b = 0; b = 0;
+	zero.vect_u8 = vdupq_n_u8(0);
+	oe_del.vect_u8 = vdupq_n_u8((uint8_t)(_o_del + _e_del));
+	e_del.vect_u8 = vdupq_n_u8((uint8_t)_e_del);
+	oe_ins.vect_u8 = vdupq_n_u8((uint8_t)(_o_ins + _e_ins));
+	e_ins.vect_u8 = vdupq_n_u8((uint8_t)_e_ins);
+	shift.vect_u8 = vdupq_n_u8((uint8_t)q->shift);
+	H0 = q->H0; H1 = q->H1; E = q->E; Hmax = q->Hmax;
+	slen = q->slen;
+	for (i = 0; i < slen; ++i) {
+		vst1q_u8((uint8_t*)(E + i), vdupq_n_u8(0));
+		vst1q_u8((uint8_t*)(H0 + i), vdupq_n_u8(0));
+		vst1q_u8((uint8_t*)(Hmax + i), vdupq_n_u8(0));
+	}
+	// the core loop
+	for (i = 0; i < tlen; ++i) {
+		int j, k, imax;
+		__m128i e, h, t, f = zero, max = zero, *S = q->qp + target[i] * slen; // s is the 1st score vector
+		h.vect_u8 = vld1q_u8((const uint8_t*)(H0 + slen - 1)); // h=H'(i-1,j-1)
+		h.vect_u8 = vextq_u8(vdupq_n_u8(0), h.vect_u8, 15); // _mm_slli_si128(h, 1): shift left 1 byte
+		for (j = 0; LIKELY(j < slen); ++j) {
+			/* SW cells are computed in the following order:
+			 *   H(i,j)   = max{H(i-1,j-1)+S(i,j), E(i,j), F(i,j)}
+			 *   E(i+1,j) = max{H(i,j)-q, E(i,j)-r}
+			 *   F(i,j+1) = max{H(i,j)-q, F(i,j)-r}
+			 */
+			// compute H'(i,j); note that at the beginning, h=H'(i-1,j-1)
+			h.vect_u8 = vqaddq_u8(h.vect_u8, vld1q_u8((const uint8_t*)(S + j)));
+			h.vect_u8 = vqsubq_u8(h.vect_u8, shift.vect_u8); // h=H'(i-1,j-1)+S(i,j)
+			e.vect_u8 = vld1q_u8((const uint8_t*)(E + j)); // e=E'(i,j)
+			h.vect_u8 = vmaxq_u8(h.vect_u8, e.vect_u8);
+			h.vect_u8 = vmaxq_u8(h.vect_u8, f.vect_u8); // h=H'(i,j)
+			max.vect_u8 = vmaxq_u8(max.vect_u8, h.vect_u8); // set max
+			vst1q_u8((uint8_t*)(H1 + j), h.vect_u8); // save to H'(i,j)
+			// now compute E'(i+1,j)
+			e.vect_u8 = vqsubq_u8(e.vect_u8, e_del.vect_u8); // e=E'(i,j) - e_del
+			t.vect_u8 = vqsubq_u8(h.vect_u8, oe_del.vect_u8); // h=H'(i,j) - o_del - e_del
+			e.vect_u8 = vmaxq_u8(e.vect_u8, t.vect_u8); // e=E'(i+1,j)
+			vst1q_u8((uint8_t*)(E + j), e.vect_u8); // save to E'(i+1,j)
+			// now compute F'(i,j+1)
+			f.vect_u8 = vqsubq_u8(f.vect_u8, e_ins.vect_u8);
+			t.vect_u8 = vqsubq_u8(h.vect_u8, oe_ins.vect_u8); // h=H'(i,j) - o_ins - e_ins
+			f.vect_u8 = vmaxq_u8(f.vect_u8, t.vect_u8);
+			// get H'(i-1,j) and prepare for the next j
+			h.vect_u8 = vld1q_u8((const uint8_t*)(H0 + j)); // h=H'(i-1,j)
+		}
+		// NB: we do not need to set E(i,j) as we disallow adjecent insertion and then deletion
+		for (k = 0; LIKELY(k < 16); ++k) { // this block mimics SWPS3; NB: H(i,j) updated in the lazy-F loop cannot exceed max
+			f.vect_u8 = vextq_u8(vdupq_n_u8(0), f.vect_u8, 15); // _mm_slli_si128(f, 1)
+			for (j = 0; LIKELY(j < slen); ++j) {
+				h.vect_u8 = vld1q_u8((const uint8_t*)(H1 + j));
+				h.vect_u8 = vmaxq_u8(h.vect_u8, f.vect_u8); // h=H'(i,j)
+				vst1q_u8((uint8_t*)(H1 + j), h.vect_u8);
+				h.vect_u8 = vqsubq_u8(h.vect_u8, oe_ins.vect_u8);
+				f.vect_u8 = vqsubq_u8(f.vect_u8, e_ins.vect_u8);
+				// NEON-native early exit: if F <= H for all lanes, no further updates possible
+				if (UNLIKELY(vmaxvq_u8(vqsubq_u8(f.vect_u8, h.vect_u8)) == 0)) goto end_loop16;
+			}
+		}
+end_loop16:
+		imax = (int)vmaxvq_u8(max.vect_u8); // horizontal max - single NEON instruction instead of SSE shift-reduce
+
+		if (imax >= minsc) { // write the b array; this condition adds branching unfortunately
+			if (n_b == 0 || (int32_t)b[n_b-1] + 1 != i) { // then append
+				if (n_b == m_b) {
+					m_b = m_b? m_b<<1 : 8;
+					b = (uint64_t*) realloc (b, 8 * m_b);
+				}
+				b[n_b++] = (uint64_t)imax<<32 | i;
+			} else if ((int)(b[n_b-1]>>32) < imax) b[n_b-1] = (uint64_t)imax<<32 | i; // modify the last
+		}
+		if (imax > gmax) {
+			gmax = imax; te = i; // te is the end position on the target
+			for (j = 0; LIKELY(j < slen); ++j) // keep the H1 vector
+				vst1q_u8((uint8_t*)(Hmax + j), vld1q_u8((const uint8_t*)(H1 + j)));
+			if (gmax + q->shift >= 255 || gmax >= endsc) break;
+		}
+		S = H1; H1 = H0; H0 = S; // swap H0 and H1
+	}
+	r.score = gmax + q->shift < 255? gmax : 255;
+	r.te = te;
+	if (r.score != 255) { // get a->qe, the end of query match; find the 2nd best score
+		int max = -1, tmp, low, high, qlen = slen * 16;
+		uint8_t *t = (uint8_t*) Hmax;
+		for (i = 0; i < qlen; ++i, ++t)
+			if ((int)*t > max) max = *t, r.qe = i / 16 + i % 16 * slen;
+			else if ((int)*t == max && (tmp = i / 16 + i % 16 * slen) < r.qe) r.qe = tmp; 
+		//printf("%d,%d\n", max, gmax);
+		if (b) {
+			i = (r.score + q->max - 1) / q->max;
+			low = te - i; high = te + i;
+			for (i = 0; i < n_b; ++i) {
+				int e = (int32_t)b[i];
+				if ((e < low || e > high) && (int)(b[i]>>32) > r.score2)
+					r.score2 = b[i]>>32, r.te2 = e;
+			}			
+		}
+	}
+	free(b);
+	return r;
+}
+
+#else /* x86 / avx2neon fallback */
 
 kswr_t ksw_u8(kswq_t *q, int tlen, const uint8_t *target,
 			  int _o_del, int _e_del, int _o_ins, int _e_ins,
@@ -255,6 +378,118 @@ end_loop16:
 	return r;
 }
 
+#endif /* KUNPENG_ARM64 / x86 */
+
+/* =========================================================================
+ * ksw_i16: int16 Smith-Waterman
+ * ========================================================================= */
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+kswr_t ksw_i16(kswq_t *q, int tlen, const uint8_t *target, int _o_del, int _e_del, int _o_ins, int _e_ins, int xtra)
+{
+	int slen, i, m_b, n_b, te = -1, gmax = 0, minsc, endsc;
+	uint64_t *b;
+	__m128i zero, oe_del, e_del, oe_ins, e_ins, *H0, *H1, *E, *Hmax;
+	kswr_t r;
+
+	// initialization
+	r = g_defr;
+	minsc = (xtra&KSW_XSUBO)? xtra&0xffff : 0x10000;
+	endsc = (xtra&KSW_XSTOP)? xtra&0xffff : 0x10000;
+	m_b = n_b = 0; b = 0;
+	zero.vect_s16 = vdupq_n_s16(0);
+	oe_del.vect_s16 = vdupq_n_s16((int16_t)(_o_del + _e_del));
+	e_del.vect_s16 = vdupq_n_s16((int16_t)_e_del);
+	oe_ins.vect_s16 = vdupq_n_s16((int16_t)(_o_ins + _e_ins));
+	e_ins.vect_s16 = vdupq_n_s16((int16_t)_e_ins);
+	H0 = q->H0; H1 = q->H1; E = q->E; Hmax = q->Hmax;
+	slen = q->slen;
+	for (i = 0; i < slen; ++i) {
+		vst1q_s16((int16_t*)(E + i), vdupq_n_s16(0));
+		vst1q_s16((int16_t*)(H0 + i), vdupq_n_s16(0));
+		vst1q_s16((int16_t*)(Hmax + i), vdupq_n_s16(0));
+	}
+	// the core loop
+	for (i = 0; i < tlen; ++i) {
+		int j, k, imax;
+		__m128i e, t, h, f = zero, max = zero, *S = q->qp + target[i] * slen; // s is the 1st score vector
+		h.vect_s16 = vld1q_s16((const int16_t*)(H0 + slen - 1)); // h=H'(i-1,j-1)
+		// _mm_slli_si128(h, 2): shift left by 2 bytes (1 int16 position)
+		h.vect_u8 = vextq_u8(vdupq_n_u8(0), h.vect_u8, 14);
+		for (j = 0; LIKELY(j < slen); ++j) {
+			h.vect_s16 = vqaddq_s16(h.vect_s16, vld1q_s16((const int16_t*)(S + j)));
+			e.vect_s16 = vld1q_s16((const int16_t*)(E + j));
+			h.vect_s16 = vmaxq_s16(h.vect_s16, e.vect_s16);
+			h.vect_s16 = vmaxq_s16(h.vect_s16, f.vect_s16);
+			max.vect_s16 = vmaxq_s16(max.vect_s16, h.vect_s16);
+			vst1q_s16((int16_t*)(H1 + j), h.vect_s16);
+			// E: saturating unsigned subtract for gap extension
+			e.vect_u16 = vqsubq_u16(e.vect_u16, e_del.vect_u16);
+			t.vect_u16 = vqsubq_u16(h.vect_u16, oe_del.vect_u16);
+			e.vect_s16 = vmaxq_s16(e.vect_s16, t.vect_s16);
+			vst1q_s16((int16_t*)(E + j), e.vect_s16);
+			// F: saturating unsigned subtract for gap extension
+			f.vect_u16 = vqsubq_u16(f.vect_u16, e_ins.vect_u16);
+			t.vect_u16 = vqsubq_u16(h.vect_u16, oe_ins.vect_u16);
+			f.vect_s16 = vmaxq_s16(f.vect_s16, t.vect_s16);
+			h.vect_s16 = vld1q_s16((const int16_t*)(H0 + j));
+		}
+		for (k = 0; LIKELY(k < 16); ++k) {
+			// _mm_slli_si128(f, 2): shift left by 2 bytes
+			f.vect_u8 = vextq_u8(vdupq_n_u8(0), f.vect_u8, 14);
+			for (j = 0; LIKELY(j < slen); ++j) {
+				h.vect_s16 = vld1q_s16((const int16_t*)(H1 + j));
+				h.vect_s16 = vmaxq_s16(h.vect_s16, f.vect_s16);
+				vst1q_s16((int16_t*)(H1 + j), h.vect_s16);
+				h.vect_u16 = vqsubq_u16(h.vect_u16, oe_ins.vect_u16);
+				f.vect_u16 = vqsubq_u16(f.vect_u16, e_ins.vect_u16);
+				// NEON-native early exit: if no int16 in f is greater than h, all f <= h
+				if (UNLIKELY(vmaxvq_u16(vcgtq_s16(f.vect_s16, h.vect_s16)) == 0)) goto end_loop8;
+			}
+		}
+end_loop8:
+		imax = (int)vmaxvq_s16(max.vect_s16); // horizontal max - single NEON instruction
+
+		if (imax >= minsc) {
+			if (n_b == 0 || (int32_t)b[n_b-1] + 1 != i) {
+				if (n_b == m_b) {
+					m_b = m_b? m_b<<1 : 8;
+					b = (uint64_t*)realloc(b, 8 * m_b);
+				}
+				b[n_b++] = (uint64_t)imax<<32 | i;
+			} else if ((int)(b[n_b-1]>>32) < imax) b[n_b-1] = (uint64_t)imax<<32 | i; // modify the last
+		}
+		if (imax > gmax) {
+			gmax = imax; te = i;
+			for (j = 0; LIKELY(j < slen); ++j)
+				vst1q_s16((int16_t*)(Hmax + j), vld1q_s16((const int16_t*)(H1 + j)));
+			if (gmax >= endsc) break;
+		}
+		S = H1; H1 = H0; H0 = S;
+	}
+	r.score = gmax; r.te = te;
+	{
+		int max = -1, tmp, low, high, qlen = slen * 8;
+		uint16_t *t = (uint16_t*)Hmax;
+		for (i = 0, r.qe = -1; i < qlen; ++i, ++t)
+			if ((int)*t > max) max = *t, r.qe = i / 8 + i % 8 * slen;
+			else if ((int)*t == max && (tmp = i / 8 + i % 8 * slen) < r.qe) r.qe = tmp; 
+		if (b) {
+			i = (r.score + q->max - 1) / q->max;
+			low = te - i; high = te + i;
+			for (i = 0; i < n_b; ++i) {
+				int e = (int32_t)b[i];
+				if ((e < low || e > high) && (int)(b[i]>>32) > r.score2)
+					r.score2 = b[i]>>32, r.te2 = e;
+			}
+		}
+	}
+
+	free(b);
+	return r;
+}
+
+#else /* x86 / avx2neon fallback */
+
 kswr_t ksw_i16(kswq_t *q, int tlen, const uint8_t *target, int _o_del, int _e_del, int _o_ins, int _e_ins, int xtra) // the first gap costs -(_o+_e)
 {
 	int slen, i, m_b, n_b, te = -1, gmax = 0, minsc, endsc;
@@ -377,6 +612,8 @@ end_loop8:
 	free(b);
 	return r;
 }
+
+#endif /* KUNPENG_ARM64 / x86 */
 
 static inline void revseq(int l, uint8_t *s)
 {
@@ -501,7 +738,7 @@ int ksw_extend2(int qlen, const uint8_t *query, int tlen, const uint8_t *target,
 	max_del = max_del > 1? max_del : 1;
 	w = w < max_del? w : max_del; // TODO: is this necessary?
 	// DP loop
-	max = h0, max_i = max_j = -1; max_ie = -1, gscore = -1;
+	max = h0, max_j = -1; max_ie = -1, gscore = -1;
 	max_off = 0;
 	beg = 0, end = qlen;
 	for (i = 0; LIKELY(i < tlen); ++i) {
