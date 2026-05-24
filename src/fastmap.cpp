@@ -470,7 +470,6 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         for (int i = 0; i < num_total_logical_cpus; i++) affy[i] = i;
     }
 #endif
-#endif
 
     int32_t nreads = aux->actual_chunk_size/ READ_LEN + 10;
 
