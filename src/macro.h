@@ -45,7 +45,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define SEEDS_PER_READ 500           /* Avg seeds per read */
 #define MAX_SEEDS_PER_READ 500       /* Max seeds per read */
 #define AVG_SEEDS_PER_READ 64        /* Used for storing seeds in chains*/
-#define BATCH_SIZE 512               /* Block of reads alloacted to a thread for processing*/
+#define BATCH_SIZE 2048              /* Block of reads allocated to a thread for processing (tuned for 64-core ARM/Kunpeng 920) */
 #define BATCH_MUL 20
 #define SEEDS_PER_CHAIN 1
 #define N_SMEM_KERNEL 3

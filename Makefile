@@ -45,11 +45,11 @@ UNAME_M := $(shell uname -m)
 
 # ARM64/Kunpeng support with AVX2KI
 ifeq ($(UNAME_M),aarch64)
-ARCH_FLAGS = -DKUNPENG_ARM64=1
+ARCH_FLAGS = -DKUNPENG_ARM64=1 -DAFF=1 -DNUMA_ENABLED
 # AVX2KI flags - define SSE feature macros for translation
 AVX2KI_FLAGS = -D__SSE__=1 -D__SSE2__=1 -D__SSE3__=1 -D__SSSE3__=1 -D__SSE4_1__=1 -D__SSE4_2__=1
 AVX2KI_INCLUDES = -I/usr/local/ksl/include
-AVX2KI_LIBS = -L/usr/local/ksl/lib -lavx2neon -Wl,-rpath,/usr/local/ksl/lib
+AVX2KI_LIBS = -L/usr/local/ksl/lib -lavx2neon -Wl,-rpath,/usr/local/ksl/lib -lnuma
 CPPFLAGS += $(AVX2KI_FLAGS)
 INCLUDES += $(AVX2KI_INCLUDES)
 # Kunpeng 920 uses 128-byte cache lines
@@ -122,7 +122,7 @@ endif # !aarch64
 # ARM64/Kunpeng single-binary build
 ifeq ($(UNAME_M),aarch64)
 ifeq ($(arch),arm64)
-ARCH_FLAGS = -DKUNPENG_ARM64=1 -march=armv8.2-a -mtune=tsv110
+ARCH_FLAGS = -DKUNPENG_ARM64=1 -DAFF=1 -DNUMA_ENABLED -march=armv8.2-a -mtune=tsv110
 else ifeq ($(arch),)
 myall:arm64
 endif

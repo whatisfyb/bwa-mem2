@@ -401,7 +401,7 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
     int32_t nthreads = opt->n_threads; // global variable for profiling!
     w.nthreads = opt->n_threads;
 
-#if NUMA_ENABLED
+#if NUMA_ENABLED || (defined(__aarch64__) && defined(KUNPENG_ARM64))
     int  deno = 1;
     int tc = numa_num_task_cpus();
     int tn = numa_num_task_nodes();
@@ -421,8 +421,8 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
         numa_bitmask_free(mask);
     }
 #endif
-#if AFF && (__linux__)
-    { // Affinity/HT stuff
+#if AFF && (__linux__) && !defined(__aarch64__)
+    { // Affinity/HT stuff (x86 only - cpuid instruction)
         unsigned int cpuid[4];
         asm volatile
             ("cpuid" : "=a" (cpuid[0]), "=b" (cpuid[1]), "=c" (cpuid[2]), "=d" (cpuid[3])
@@ -448,8 +448,6 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
                 ss << i;
                 std::string str = "/sys/devices/system/cpu/cpu"+ ss.str();
                 str = str +"/topology/thread_siblings_list";
-                // std::cout << str << std::endl;
-                // std::string str = "cpu.txt";
                 FILE *fp = fopen(str.c_str(), "r");
                 if (fp == NULL) {
                     fprintf("Error: Cant open the file..\n");
@@ -481,6 +479,13 @@ static int process(void *shared, gzFile gfp, gzFile gfp2, int pipe_threads)
                 else affy[b++] = i;
             }
         }
+    }
+#elif AFF && (__linux__) && defined(__aarch64__)
+    { // Affinity for ARM64 (no HyperThreading on Kunpeng 920)
+        int num_total_logical_cpus = get_nprocs_conf();
+        fprintf(stderr, "#cores: %d (ARM64, no HT)\n", num_total_logical_cpus);
+        // Identity mapping: pin thread i to core i (no HT remapping needed)
+        for (int i = 0; i < num_total_logical_cpus; i++) affy[i] = i;
     }
 #endif
 
@@ -978,8 +983,10 @@ int main_mem(int argc, char *argv[])
     if (fixed_chunk_size > 0)
         aux.task_size = fixed_chunk_size;
     else {
-        //aux.task_size = 10000000 * opt->n_threads; //aux.actual_chunk_size;
-        aux.task_size = opt->chunk_size * opt->n_threads; //aux.actual_chunk_size;
+        // Cap chunk_size multiplier for high thread counts to avoid memory pressure
+        // For 64-core Kunpeng 920: 10M * 16 = 160M bp/chunk (vs 640M unbounded)
+        int chunk_mult = opt->n_threads < 16 ? opt->n_threads : 16;
+        aux.task_size = opt->chunk_size * chunk_mult;
     }
     tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
 

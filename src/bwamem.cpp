@@ -135,8 +135,8 @@ mem_opt_t *mem_opt_init()
     o->max_XA_hits_alt = 200;
     o->max_matesw = 50;
     o->mask_level_redun = 0.95;
-    o->min_chain_weight = 0;
-    o->max_chain_extend = 1<<30;
+    o->min_chain_weight = 38;   // 2 * min_seed_len, filter weak single-seed chains
+    o->max_chain_extend = 10;   // limit shadowed chain extensions per read (Kunpeng 64-core tuned)
     o->mapQ_coef_len = 50; o->mapQ_coef_fac = log(o->mapQ_coef_len);
     bwa_fill_scmat(o->a, o->b, o->mat);
     return o;
@@ -1172,6 +1172,92 @@ int mem_kernel2_core(FMI_search *fmi,
     return 1;
 }
 
+/* Combined BWT+ALN worker: processes BWT/SMEM seed generation and SW extension
+ * in a single call, eliminating the barrier between worker_bwt and worker_aln.
+ * Used for both SE and PE pipelines. */
+static void worker_bwt_aln(void *data, int seq_id, int batch_size, int tid)
+{
+    worker_t *w = (worker_t*) data;
+    int seedBufSz = w->seedBufSize;
+    int memSize = w->nreads;
+
+    if (batch_size < BATCH_SIZE) {
+        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
+    }
+
+    // Phase 1: BWT/SMEM seed generation
+    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
+    mem_kernel1_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
+                     seedBufSz,
+                     &(w->mmc),
+                     tid);
+    printf_(VER, "4. Done mem_kernel1_core....\n");
+
+    // Phase 2: SW extension (immediately after BWT, no global barrier)
+    printf_(VER, "11. Calling mem_kernel2_core..\n");
+    mem_kernel2_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     w->regs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     &w->mmc,
+                     w->ref_string,
+                     tid);
+    printf_(VER, "11. Done mem_kernel2_core....\n");
+}
+
+/* Combined BWT+ALN+SAM worker for SE reads.
+ * Eliminates ALL barriers: BWT → ALN → SAM in a single kt_for call.
+ * Only safe for SE mode (no cross-read dependencies). */
+static void worker_bwt_aln_sam(void *data, int seq_id, int batch_size, int tid)
+{
+    // First do BWT+ALN (reuse the merged worker)
+    worker_bwt_aln(data, seq_id, batch_size, tid);
+
+    // Then do SAM output for SE reads
+    worker_t *w = (worker_t*) data;
+    for (int i = seq_id; i < seq_id + batch_size; i++)
+    {
+        mem_mark_primary_se(w->opt, w->regs[i].n,
+                            w->regs[i].a,
+                            w->n_processed + i);
+#if V17
+        if (w->opt->flag & MEM_F_PRIMARY5) mem_reorder_primary5(w->opt->T, &w->regs[i]);
+#endif
+        mem_reg2sam(w->opt, w->fmi->idx->bns, w->fmi->idx->pac, &w->seqs[i],
+                    &w->regs[i], 0, 0);
+        free(w->regs[i].a);
+    }
+}
+
+/* Original worker_bwt preserved for reference, no longer called directly */
+static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
+{
+    worker_t *w = (worker_t*) data;
+    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
+    int seedBufSz = w->seedBufSize;
+
+    int memSize = w->nreads;
+    if (batch_size < BATCH_SIZE) {
+        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
+    }
+
+    mem_kernel1_core(w->fmi, w->opt,
+                     w->seqs + seq_id,
+                     batch_size,
+                     w->chain_ar + seq_id,
+                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
+                     seedBufSz,
+                     &(w->mmc),
+                     tid);
+    printf_(VER, "4. Done mem_kernel1_core....\n");
+}
+
+/* Original worker_aln preserved for reference, no longer called directly */
 static void worker_aln(void *data, int seq_id, int batch_size, int tid)
 {
     worker_t *w = (worker_t*) data;
@@ -1186,31 +1272,6 @@ static void worker_aln(void *data, int seq_id, int batch_size, int tid)
                      w->ref_string,
                      tid);
     printf_(VER, "11. Done mem_kernel2_core....\n");
-
-}
-
-/* Kernel, called by threads */
-static void worker_bwt(void *data, int seq_id, int batch_size, int tid)
-{
-    worker_t *w = (worker_t*) data;
-    printf_(VER, "4. Calling mem_kernel1_core..%d %d\n", seq_id, tid);
-    int seedBufSz = w->seedBufSize;
-
-    int memSize = w->nreads;
-    if (batch_size < BATCH_SIZE) {
-        seedBufSz = (memSize - seq_id) * AVG_SEEDS_PER_READ;
-        // fprintf(stderr, "[%0.4d] Info: adjusted seedBufSz %d\n", tid, seedBufSz);
-    }
-
-    mem_kernel1_core(w->fmi, w->opt,
-                     w->seqs + seq_id,
-                     batch_size,
-                     w->chain_ar + seq_id,
-                     w->seedBuf + seq_id * AVG_SEEDS_PER_READ,
-                     seedBufSz,
-                     &(w->mmc),
-                     tid);
-    printf_(VER, "4. Done mem_kernel1_core....\n");
 }
 
 int64_t sort_classify(mem_cache *mmc, int64_t pcnt, int tid)
@@ -1353,35 +1414,35 @@ void mem_process_seqs(mem_opt_t *opt,
     //int n_ = (opt->flag & MEM_F_PE) ? n : n;   // this requires n%2==0
     int n_ = n;
 
-    uint64_t tim = __rdtsc();
-    fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt\n");
+    if (opt->flag & MEM_F_PE) {
+        // PE mode: BWT+ALN merged (1 barrier) → insert-size inference → SAM (1 barrier)
+        // Reduces from 3 barriers to 2 barriers
+        uint64_t tim = __rdtsc();
+        fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt_aln\n");
+        kt_for(worker_bwt_aln, &w, n_); // SMEMs + BSW in one pass
+        tprof[WORKER10][0] += __rdtsc() - tim;
 
-    kt_for(worker_bwt, &w, n_); // SMEMs (+SAL)
-
-    fprintf(stderr, "[0000] 2. Calling kt_for - worker_aln\n");
-
-    kt_for(worker_aln, &w, n_); // BSW
-    tprof[WORKER10][0] += __rdtsc() - tim;
-
-
-    // PAIRED_END
-    if (opt->flag & MEM_F_PE) { // infer insert sizes if not provided
+        // PE insert size inference still needs all regs (barrier required)
         if (pes0)
-            memcpy_bwamem(pes, 4 * sizeof(mem_pestat_t), pes0, 4 * sizeof(mem_pestat_t), __FILE__, __LINE__); // if pes0 != NULL, set the insert-size
-                                                         // distribution as pes0
+            memcpy_bwamem(pes, 4 * sizeof(mem_pestat_t), pes0, 4 * sizeof(mem_pestat_t), __FILE__, __LINE__);
         else {
             fprintf(stderr, "[0000] Inferring insert size distribution of PE reads from data, "
                     "l_pac: %ld, n: %d\n", w.fmi->idx->bns->l_pac, n);
-            mem_pestat(opt, w.fmi->idx->bns->l_pac, n, w.regs, pes); // otherwise, infer the insert size
-                                                         // distribution from data
+            mem_pestat(opt, w.fmi->idx->bns->l_pac, n, w.regs, pes);
         }
+
+        tim = __rdtsc();
+        fprintf(stderr, "[0000] 2. Calling kt_for - worker_sam\n");
+        kt_for(worker_sam, &w, n_);   // SAM (PE batch processing)
+        tprof[WORKER20][0] += __rdtsc() - tim;
+    } else {
+        // SE mode: BWT+ALN+SAM all merged (0 barriers)
+        // Single kt_for call eliminates all inter-thread synchronization
+        uint64_t tim = __rdtsc();
+        fprintf(stderr, "[0000] 1. Calling kt_for - worker_bwt_aln_sam (single-phase SE)\n");
+        kt_for(worker_bwt_aln_sam, &w, n_); // BWT → ALN → SAM, no barriers
+        tprof[WORKER10][0] += __rdtsc() - tim;
     }
-
-    tim = __rdtsc();
-    fprintf(stderr, "[0000] 3. Calling kt_for - worker_sam\n");
-
-    kt_for(worker_sam, &w,  n_);   // SAM
-    tprof[WORKER20][0] += __rdtsc() - tim;
 
     fprintf(stderr, "\t[0000][ M::%s] Processed %d reads in %.3f "
             "CPU sec, %.3f real sec\n",
@@ -2202,50 +2263,13 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
 
             lim_g[l+1] += c->n;
 
-            // 冗余SW消除：当同一chain内seed的延伸区域高度重叠时，
-            // 跳过冗余seed的SW计算。判断条件：
-            // 如果当前seed s2的ref/query位移都 < 上一个已处理seed长度的一半，
-            // 则s2的left/right extension区域被上一个seed的高度覆盖，
-            // 其alignment结果几乎相同，可安全跳过。
-            // 被跳过的seed的alnreg保留score=-1，后续mem_sort_dedup_patch会过滤。
-            int64_t dedup_last_rbeg = -1;
-            int32_t dedup_last_qbeg = -1;
-            int32_t dedup_last_len = 0;
-            int32_t seeds_skipped = 0;
-
             // uint64_t tim = __rdtsc();
             for (int k=c->n-1; k >= 0; k--)
             {
                 s = &c->seeds[(uint32_t)srt[k]];
 
-                // 冗余检测：如果当前seed与上一个已处理seed高度重叠，跳过SW
-                if (dedup_last_rbeg >= 0 && dedup_last_len > 0) {
-                    int64_t rdist = s->rbeg > dedup_last_rbeg ? s->rbeg - dedup_last_rbeg : dedup_last_rbeg - s->rbeg;
-                    int32_t qdist = s->qbeg > dedup_last_qbeg ? s->qbeg - dedup_last_qbeg : dedup_last_qbeg - s->qbeg;
-                    // 如果ref和query位移都小于seed长度的一半，延伸区域重叠>75%
-                    if (0 && rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
-                        // 跳过这个seed的SW计算，但仍创建alnreg记录（score=-1）
-                        seeds_skipped++;
-                        // 更新last seed（不更新，保持上一个有效seed的位置）
-                        // 注意：不更新last信息，让后续seed也和同一个有效seed比较
-                        continue;
-                    }
-                }
-
-                // 冗余检测：如果当前seed与上一个已处理seed高度重叠，跳过SW计算
-                // 仍然创建alnreg（score=-1），但不创建SeqPair，不消耗SW计算
-                int skip_sw = 0;
-                if (dedup_last_rbeg >= 0 && dedup_last_len > 0) {
-                    int64_t rdist = s->rbeg > dedup_last_rbeg ? s->rbeg - dedup_last_rbeg : dedup_last_rbeg - s->rbeg;
-                    int32_t qdist = s->qbeg > dedup_last_qbeg ? s->qbeg - dedup_last_qbeg : dedup_last_qbeg - s->qbeg;
-                    // 如果ref和query位移都小于seed长度的一半，延伸区域重叠>75%
-                    if (0 && rdist < (int64_t)(dedup_last_len >> 1) && qdist < (dedup_last_len >> 1)) {
-                        skip_sw = 1;
-                        seeds_skipped++;
-                    }
-                }
-
                 mem_alnreg_t *a;
+                // a = kv_pushp(mem_alnreg_t, *av);
                 a = &av->a[av->n++];
                 memset(a, 0, sizeof(mem_alnreg_t));
 
@@ -2260,14 +2284,6 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                 a->rb = a->qb = a->re = a->qe = H0_;
 
                 tprof[PE19][tid] ++;
-
-                if (skip_sw) {
-                    // 跳过SW计算，但记录seed位置用于下一个seed的冗余判断
-                    dedup_last_rbeg = s->rbeg;
-                    dedup_last_qbeg = s->qbeg;
-                    dedup_last_len = s->len;
-                    continue;
-                }
 
                 int flag = 0;
                 std::pair<int, int> pr;
@@ -2477,11 +2493,8 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         }
                     }
                 }
-                // 记录当前seed位置，用于下一个seed的冗余判断
-                dedup_last_rbeg = s->rbeg;
-                dedup_last_qbeg = s->qbeg;
-                dedup_last_len = s->len;
             }
+            // tprof[MEM_ALN2_DOWN1][tid] += __rdtsc() - tim;
         }
     }
     // tprof[MEM_ALN2_UP][tid] += __rdtsc() - timUP;
