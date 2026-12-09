@@ -2266,6 +2266,11 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                 srtg[spos++] = srt[i];
 
             lim_g[l+1] += c->n;
+            // [opt-sw-dedup] 冗余SW消除（C 口径）：与上一个真正参与SW的seed
+            // 在ref/query位移都<=1bp时跳过本seed的SW。占位alnreg已在循环内先建好，
+            // s->aln 始终指向本read内合法alnreg，purge 路径安全。
+            int64_t dedup_last_rbeg = -1;
+            int32_t dedup_last_qbeg = -1;
 
             // uint64_t tim = __rdtsc();
             for (int k=c->n-1; k >= 0; k--)
@@ -2288,6 +2293,17 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                 a->rb = a->qb = a->re = a->qe = H0_;
 
                 tprof[PE19][tid] ++;
+
+                // 与上一个参与SW的seed近乎重合 -> 不生成SeqPair（不消耗SW）
+                if (dedup_last_rbeg >= 0) {
+                    int64_t rdist = s->rbeg > dedup_last_rbeg ? s->rbeg - dedup_last_rbeg : dedup_last_rbeg - s->rbeg;
+                    int32_t qdist = s->qbeg > dedup_last_qbeg ? s->qbeg - dedup_last_qbeg : dedup_last_qbeg - s->qbeg;
+                    if (rdist <= 1 && qdist <= 1) {
+                        continue;
+                    }
+                }
+                dedup_last_rbeg = s->rbeg;
+                dedup_last_qbeg = s->qbeg;
 
                 int flag = 0;
                 std::pair<int, int> pr;
