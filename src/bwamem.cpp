@@ -33,7 +33,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "memcpy_bwamem.h"
 
 //----------------
-extern uint64_t tprof[LIM_R][LIM_C];
+extern uint64_t tprof[LIM_R][LIM_C * TPROF_STRIDE];
 //----------------
 #include "kbtree.h"
 
@@ -384,7 +384,7 @@ static int test_and_merge(const mem_opt_t *opt, int64_t l_pac, mem_chain_t *c,
                 if ((auxSeedBuf = (mem_seed_t *) calloc(c->m, sizeof(mem_seed_t))) == NULL) { fprintf(stderr, "ERROR: out of memory auxSeedBuf\n"); exit(1); }
                 memcpy_bwamem((char*) (auxSeedBuf), c->m * sizeof(mem_seed_t), c->seeds, c->n * sizeof(mem_seed_t), __FILE__, __LINE__);
                 c->seeds = auxSeedBuf;
-                tprof[PE13][tid]++;
+                tprof[PE13][TPROF_IDX(tid)]++;
             } else {  // new memory
                 // fprintf(stderr, "[%0.4d] re-allocing old seed, m: %d\n", tid, c->m);
                 if ((auxSeedBuf = (mem_seed_t *) realloc(c->seeds, c->m * sizeof(mem_seed_t))) == NULL) { fprintf(stderr, "ERROR: out of memory auxSeedBuf\n"); exit(1); }
@@ -516,7 +516,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
         if (c->w < opt->min_chain_weight)
         {
             if (c->m > SEEDS_PER_CHAIN) {
-                tprof[PE11][tid] ++;
+                tprof[PE11][TPROF_IDX(tid)] ++;
                 free(c->seeds);
             }
             //free(c->seeds);
@@ -608,7 +608,7 @@ int mem_chain_flt(const mem_opt_t *opt, int n_chn_, mem_chain_t *a_, int tid)
             if (c->kept == 0)
             {
                 if (c->m > SEEDS_PER_CHAIN) {
-                    tprof[PE11][tid] ++;
+                    tprof[PE11][TPROF_IDX(tid)] ++;
                     free(c->seeds);
                 }
                 //free(c->seeds);
@@ -875,7 +875,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         uint64_t tim = __rdtsc();
         fmi->get_sa_entries_prefetch(&matchArray[smem_ptr], sa_coord, &cnt_,
                                      pos - smem_ptr + 1, opt->max_occ, tid, id);  // sa compressed prefetch
-        tprof[MEM_SA][tid] += __rdtsc() - tim;
+        tprof[MEM_SA][TPROF_IDX(tid)] += __rdtsc() - tim;
         #endif
 
         for (i = smem_ptr; i <= pos; i++)
@@ -890,7 +890,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
             #if !SA_COMPRESSION
             uint64_t tim = __rdtsc();
             fmi->get_sa_entries(p, sa_coord, &cnt, 1, opt->max_occ);
-            tprof[MEM_SA][tid] += __rdtsc() - tim;
+            tprof[MEM_SA][TPROF_IDX(tid)] += __rdtsc() - tim;
             #endif
 
             cnt = 0;
@@ -935,7 +935,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
                         tmp.m += 1;
                         tmp.seeds = (mem_seed_t *)calloc (tmp.m, sizeof(mem_seed_t));
                         assert(tmp.seeds != NULL);
-                        tprof[PE13][tid]++;
+                        tprof[PE13][TPROF_IDX(tid)]++;
                     }
                     else {
                         tmp.seeds = seedBuf + seedBufCount;
@@ -968,7 +968,7 @@ void mem_chain_seeds(FMI_search *fmi, const mem_opt_t *opt,
         kb_destroy(chn, tree);
 
     } // iterations over input reads
-    tprof[MEM_SA_BLOCK][tid] += __rdtsc() - tim;
+    tprof[MEM_SA_BLOCK][TPROF_IDX(tid)] += __rdtsc() - tim;
 
     _mm_free(sa_coord);
 }
@@ -1050,7 +1050,7 @@ int mem_kernel1_core(FMI_search *fmi,
         exit(EXIT_FAILURE);
     }
     printf_(VER, "6. Done! mem_collect_smem, num_smem: %ld\n", num_smem);
-    tprof[MEM_COLLECT][tid] += __rdtsc() - tim;
+    tprof[MEM_COLLECT][TPROF_IDX(tid)] += __rdtsc() - tim;
 
 
     /********************* Kernel 1.1: SA2REF **********************/
@@ -1120,7 +1120,7 @@ int mem_kernel2_core(FMI_search *fmi,
                                   tid);
 
     printf_(VER, "9. Done mem_chain2aln...\n\n");
-    tprof[MEM_ALN2][tid] += __rdtsc() - tim;
+    tprof[MEM_ALN2][TPROF_IDX(tid)] += __rdtsc() - tim;
 
     // tim = __rdtsc();
     for (int l=0; l<nseq; l++) {
@@ -1130,10 +1130,10 @@ int mem_kernel2_core(FMI_search *fmi,
             mem_chain_t chn = chain->a[i];
             if (chn.m > SEEDS_PER_CHAIN)
             {
-                tprof[PE11][tid] ++;
+                tprof[PE11][TPROF_IDX(tid)] ++;
                 free(chn.seeds);
             }
-            tprof[PE12][tid]++;
+            tprof[PE12][TPROF_IDX(tid)]++;
         }
         free(chain_ar[l].a);
     }
@@ -2292,7 +2292,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                 a->c = c; //ptr
                 a->rb = a->qb = a->re = a->qe = H0_;
 
-                tprof[PE19][tid] ++;
+                tprof[PE19][TPROF_IDX(tid)] ++;
 
                 // 与上一个参与SW的seed近乎重合 -> 不生成SeqPair（不消耗SW）
                 if (dedup_last_rbeg >= 0) {
@@ -2473,7 +2473,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         mmc->seqBufRightRef[tid*CACHE_LINE] = seqBufRightRef = seqBufRef_;
                     }
 
-                    tprof[PE23][tid] += sp.len1 + sp.len2;
+                    tprof[PE23][TPROF_IDX(tid)] += sp.len1 + sp.len2;
 
                     uint8_t *qs = seqBufRightQer + sp.idq;
                     uint8_t *rs = seqBufRightRef + sp.idr;
@@ -3060,7 +3060,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                         mem_alnreg_t *ar = &(av_v[l].a[s->aln]);
                         ar->qb = ar->qe = -1;         // purge the alingment
                         srt2[k] = UINT_MAX;
-                        tprof[PE18][tid]++;
+                        tprof[PE18][TPROF_IDX(tid)]++;
                         continue;
                     }
                 }

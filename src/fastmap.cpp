@@ -45,7 +45,7 @@ int affy[256];
 #endif
 
 // --------------
-extern uint64_t tprof[LIM_R][LIM_C];
+extern uint64_t tprof[LIM_R][LIM_C * TPROF_STRIDE];
 // ---------------
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -988,7 +988,7 @@ int main_mem(int argc, char *argv[])
         int chunk_mult = opt->n_threads < 16 ? opt->n_threads : 16;
         aux.task_size = opt->chunk_size * chunk_mult;
     }
-    tprof[MISC][1] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
+    tprof[MISC][TPROF_IDX(1)] = opt->chunk_size = aux.actual_chunk_size = aux.task_size;
 
     tim = __rdtsc();
 

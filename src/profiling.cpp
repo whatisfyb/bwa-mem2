@@ -33,7 +33,8 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include <assert.h>
 #include "profiling.h"
 
-int find_opt(uint64_t *a, int len, uint64_t *max, uint64_t *min, double *avg)
+/* 跨步版：tprof 每个线程的槽位按 TPROF_STRIDE 个 uint64_t 隔开，不能再连续扫描；stride==1 时与原 find_opt 完全一致。 */
+int find_opt_s(uint64_t *a, int stride, int len, uint64_t *max, uint64_t *min, double *avg)
 {
     *max = 0;
     *min = 1e15;
@@ -42,13 +43,19 @@ int find_opt(uint64_t *a, int len, uint64_t *max, uint64_t *min, double *avg)
     int i=0;
     for (i=0; i<len; i++)
     {
-        if (a[i] > *max) *max = a[i];
-        if (a[i] < *min) *min = a[i];
-        *avg += a[i];
+        uint64_t v = a[(size_t)i * (size_t)stride];
+        if (v > *max) *max = v;
+        if (v < *min) *min = v;
+        *avg += v;
     }
     *avg /= len;
 
     return 1;
+}
+
+int find_opt(uint64_t *a, int len, uint64_t *max, uint64_t *min, double *avg)
+{
+    return find_opt_s(a, 1, len, max, min, avg);
 }
 
 int display_stats(int nthreads)
@@ -116,46 +123,46 @@ int display_stats(int nthreads)
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
 #if HIDE
-    find_opt(tprof[MEM_ALN_M1], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_ALN_M1], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tMEM_ALN_CHAIN_FLT avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
-    find_opt(tprof[MEM_ALN_M2], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_ALN_M2], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tMEM_ALN_CHAIN_SEED avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 #endif
     
-    find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_COLLECT], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSMEM compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
 #if HIDE
-    find_opt(tprof[MEM_CHAIN], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_CHAIN], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tMEM_CHAIN avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 #endif
     
-    find_opt(tprof[MEM_SA_BLOCK], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_SA_BLOCK], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tSAL compute avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     
     #if 1 //HIDE
-    find_opt(tprof[MEM_SA], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_SA], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\t\t\tMEM_SA avg: %0.2lf, (%0.2lf, %0.2lf)\n\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
     #endif
     
     // printf("\n\t BSW compute time (sec):\n");
-    find_opt(tprof[MEM_ALN2], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_ALN2], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "\t\tBSW time, avg: %0.2lf, (%0.2lf, %0.2lf)\n",
             avg*1.0/proc_freq, max*1.0/proc_freq, min*1.0/proc_freq);
 
     #if HIDE
     int agg1 = 0, agg2 = 0, agg3 = 0;
     for (int i=0; i<nthreads; i++) {
-        agg1 += tprof[PE11][i];
-        agg2 += tprof[PE12][i];
-        agg3 += tprof[PE13][i];
+        agg1 += tprof[PE11][TPROF_IDX(i)];
+        agg2 += tprof[PE12][TPROF_IDX(i)];
+        agg3 += tprof[PE13][TPROF_IDX(i)];
     }
     if (agg1 != agg3) 
         fprintf(stderr, "There is a discrepancy re-allocs, plz rectify!!\n");
@@ -168,7 +175,7 @@ int display_stats(int nthreads)
 
     double res, max_ = 0, min_=1e10;
     for (int i=0; i<nthreads; i++) {
-        double val = (tprof[ALIGN1][i]*1.0) / tprof[MEM_CHAIN][i];
+        double val = (tprof[ALIGN1][TPROF_IDX(i)]*1.0) / tprof[MEM_CHAIN][TPROF_IDX(i)];
         res += val;
         if (max_ < val) max_ = val;
         if (min_ > val) min_ = val;
@@ -178,8 +185,8 @@ int display_stats(int nthreads)
 
     int64_t tot_inst1 = 0, tot_inst2 = 0;
     for (int i=0; i<nthreads; i++) {
-        tot_inst1 += tprof[SAM1][i];
-        tot_inst2 += tprof[SAM2][i];
+        tot_inst1 += tprof[SAM1][TPROF_IDX(i)];
+        tot_inst2 += tprof[SAM2][TPROF_IDX(i)];
     }
     
     fprintf(stderr, "\ttot_inst1: %ld, tot_inst2: %ld, over %d threads\n",
@@ -209,23 +216,23 @@ int display_stats(int nthreads)
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     find_opt(tprof[WORKER10], 1, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_COLLECT], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_COLLECT], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_SA_BLOCK], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_SA_BLOCK], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
-    find_opt(tprof[MEM_SA], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_SA], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     double val = 0;
-    find_opt(tprof[MEM_ALN2_UP], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_ALN2_UP], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     val += avg;
-    find_opt(tprof[CLEFT], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[CLEFT], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     val += avg;
-    find_opt(tprof[CRIGHT], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[CRIGHT], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     val += avg;
-    find_opt(tprof[MEM_ALN2_DOWN], nthreads, &max, &min, &avg);
+    find_opt_s(tprof[MEM_ALN2_DOWN], TPROF_STRIDE, nthreads, &max, &min, &avg);
     fprintf(stderr, "%0.2lf\n", avg*1.0/proc_freq);
     val += avg;
     fprintf(stderr, "%0.2lf\n", val*1.0/proc_freq);

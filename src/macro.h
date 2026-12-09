@@ -63,6 +63,11 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define MAX_THREADS 256
 #define LIM_R 128
 #define LIM_C 128
+/* tprof 伪共享修复：线程 tid 独占一条 cache line 的槽位。
+ * 第二维放大到 TPROF_STRIDE 倍，槽位索引 = tid * TPROF_STRIDE。
+ * CACHE_LINE_BYTES 在 ARM 构建由 Makefile 定义为 128，x86 默认 64。 */
+#define TPROF_STRIDE (CACHE_LINE_BYTES / 8)
+#define TPROF_IDX(tid) ((tid) * TPROF_STRIDE)
 
 #define SA_COMPRESSION 1
 #define SA_COMPX 03 // (= power of 2)

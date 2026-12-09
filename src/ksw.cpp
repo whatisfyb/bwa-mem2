@@ -42,7 +42,7 @@
 #include "ksw.h"
 #include "macro.h"
 
-extern uint64_t tprof[LIM_R][LIM_C];
+extern uint64_t tprof[LIM_R][LIM_C * TPROF_STRIDE];
 
 #ifdef USE_MALLOC_WRAPPERS
 #  include "malloc_wrap.h"

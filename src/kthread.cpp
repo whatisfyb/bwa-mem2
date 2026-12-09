@@ -36,7 +36,7 @@
 extern int affy[256];
 #endif
 
-extern uint64_t tprof[LIM_R][LIM_C];
+extern uint64_t tprof[LIM_R][LIM_C * TPROF_STRIDE];
 
 static inline long steal_work(kt_for_t *t)
 {

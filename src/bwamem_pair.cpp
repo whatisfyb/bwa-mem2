@@ -53,7 +53,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #define MAPPING_BOUND 3.0
 #define MAX_STDDEV    4.0
 
-extern uint64_t tprof[LIM_R][LIM_C];
+extern uint64_t tprof[LIM_R][LIM_C * TPROF_STRIDE];
 
 static inline int mem_infer_dir(int64_t l_pac, int64_t b1, int64_t b2, int64_t *dist)
 {
