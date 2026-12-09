@@ -2058,6 +2058,7 @@ inline void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArra
         // int minval = sp.h0 + max_(sp.len1, sp.len2);
         int minval = sp.h0 + min_(sp.len1, sp.len2) * score_a;
         if (minval < 0) minval_probe_hit(sp, minval);   /* 探针：记录原始负值 */
+        if (minval < 0) minval = 0;   /* 负分归零：band 取下限，桶内顺序不受影响 */
         if (sp.len1 < MAX_SEQ_LEN8 && sp.len2 < MAX_SEQ_LEN8 && minval < MAX_SEQ_LEN8)
             hist[minval]++;
         else if(sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval < MAX_SEQ_LEN16)
@@ -2089,6 +2090,7 @@ inline void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArra
         // int minval = sp.h0 + max_(sp.len1, sp.len2);
         int minval = sp.h0 + min_(sp.len1, sp.len2) * score_a;
         if (minval < 0) minval_probe_hit(sp, minval);   /* 探针：记录原始负值 */
+        if (minval < 0) minval = 0;   /* 负分归零：band 取下限，桶内顺序不受影响 */
 
         if (sp.len1 < MAX_SEQ_LEN8 && sp.len2 < MAX_SEQ_LEN8 && minval < MAX_SEQ_LEN8)
         {
