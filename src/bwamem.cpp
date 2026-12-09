@@ -1988,6 +1988,53 @@ uint8_t *bns_fetch_seq_v2(const bntseq_t *bns, const uint8_t *pac,
 }
 
 
+/* ===== minval 探针：commit 1 纯统计、不改行为，修好后删除 =====
+ * 目的：确认 sortPairsLenExt 里 hist[minval] 的负下标越界在 master 上是否真会发生。
+ * 命中即写 stderr（无缓冲），因此随后崩溃也能拿到数据；每 500 次再打一条存活信号。 */
+static long g_minval_hits  = 0;
+static long g_minval_neg8  = 0;
+static long g_minval_neg16 = 0;
+static long g_minval_neg3  = 0;
+static long g_minval_left  = 0;
+static long g_minval_right = 0;
+static int  g_minval_min   = 0;
+static int  g_minval_reg   = 0;
+static __thread int g_minval_src = 0;   /* 1 = 左延伸，2 = 右延伸 */
+
+static void minval_probe_dump(void)
+{
+    fprintf(stderr, "[minval] summary total=%ld neg8=%ld neg16=%ld neg3=%ld "
+                    "left=%ld right=%ld min=%d\n",
+            g_minval_hits, g_minval_neg8, g_minval_neg16, g_minval_neg3,
+            g_minval_left, g_minval_right, g_minval_min);
+}
+
+static void minval_probe_hit(const SeqPair &sp, int minval)
+{
+    int bucket, cur;
+    long n;
+    if (__sync_bool_compare_and_swap(&g_minval_reg, 0, 1))
+        atexit(minval_probe_dump);
+    /* 与 sortPairsLenExt 的三个分支条件逐字一致，仅用于标注命中落在哪个桶 */
+    bucket = (sp.len1 < MAX_SEQ_LEN8  && sp.len2 < MAX_SEQ_LEN8  && minval < MAX_SEQ_LEN8 ) ? 8
+           : (sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval < MAX_SEQ_LEN16) ? 16 : 3;
+    n = __sync_add_and_fetch(&g_minval_hits, 1);
+    if (bucket == 8)       __sync_add_and_fetch(&g_minval_neg8, 1);
+    else if (bucket == 16) __sync_add_and_fetch(&g_minval_neg16, 1);
+    else                   __sync_add_and_fetch(&g_minval_neg3, 1);
+    if (g_minval_src == 1)      __sync_add_and_fetch(&g_minval_left, 1);
+    else if (g_minval_src == 2) __sync_add_and_fetch(&g_minval_right, 1);
+    cur = g_minval_min;
+    while (minval < cur && !__sync_bool_compare_and_swap(&g_minval_min, cur, minval))
+        cur = g_minval_min;
+    if (n <= 200 || (n % 500) == 0)
+        fprintf(stderr, "[minval] hit=%ld src=%d bucket=%d minval=%d len=(%d,%d) h0=%d "
+                        "| neg8=%ld neg16=%ld neg3=%ld left=%ld right=%ld min=%d\n",
+                n, g_minval_src, bucket, minval, sp.len1, sp.len2, sp.h0,
+                g_minval_neg8, g_minval_neg16, g_minval_neg3,
+                g_minval_left, g_minval_right, g_minval_min);
+}
+
 inline void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArray,
                             int32_t *hist, int &numPairs128, int &numPairs16,
                             int &numPairs1, int score_a)
@@ -2010,6 +2057,7 @@ inline void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArra
         SeqPair sp = pairArray[i];
         // int minval = sp.h0 + max_(sp.len1, sp.len2);
         int minval = sp.h0 + min_(sp.len1, sp.len2) * score_a;
+        if (minval < 0) minval_probe_hit(sp, minval);   /* 探针：记录原始负值 */
         if (sp.len1 < MAX_SEQ_LEN8 && sp.len2 < MAX_SEQ_LEN8 && minval < MAX_SEQ_LEN8)
             hist[minval]++;
         else if(sp.len1 < MAX_SEQ_LEN16 && sp.len2 < MAX_SEQ_LEN16 && minval < MAX_SEQ_LEN16)
@@ -2040,6 +2088,7 @@ inline void sortPairsLenExt(SeqPair *pairArray, int32_t count, SeqPair *tempArra
         SeqPair sp = pairArray[i];
         // int minval = sp.h0 + max_(sp.len1, sp.len2);
         int minval = sp.h0 + min_(sp.len1, sp.len2) * score_a;
+        if (minval < 0) minval_probe_hit(sp, minval);   /* 探针：记录原始负值 */
 
         if (sp.len1 < MAX_SEQ_LEN8 && sp.len2 < MAX_SEQ_LEN8 && minval < MAX_SEQ_LEN8)
         {
@@ -2508,6 +2557,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
                                           sizeof(int32_t), 64);
 
     /* Sorting based score is required as that affects the use of SIMD lanes */
+    g_minval_src = 1;   /* 探针：左延伸 */
     sortPairsLenExt(seqPairArrayLeft128, numPairsLeft, seqPairArrayAux, hist,
                     numPairsLeft128, numPairsLeft16, numPairsLeft1, opt->a);
     assert(numPairsLeft == (numPairsLeft128 + numPairsLeft16 + numPairsLeft1));
@@ -2741,6 +2791,7 @@ void mem_chain2aln_across_reads_V2(const mem_opt_t *opt, const bntseq_t *bns,
         sp->h0 = a->score;
     }
 
+    g_minval_src = 2;   /* 探针：右延伸 */
     sortPairsLenExt(seqPairArrayRight128, numPairsRight, seqPairArrayAux,
                     hist, numPairsRight128, numPairsRight16, numPairsRight1, opt->a);
 
