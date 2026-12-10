@@ -4567,6 +4567,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     return;
 }
 
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+// [s2] KSL 的 avx2neon 层没有 _mm_max_epi8/_mm_min_epi8（文件里 4788 行那句注释就是证据），
+//      对角域的值可为负，必须用有符号语义，这里用 cmpgt + blendv 精确拼出来。
+static inline __m128i bm2_max_epi8_sse(__m128i a, __m128i b) {
+    __m128i c = _mm_cmpgt_epi8(a, b);
+    return _mm_blendv_epi8(b, a, c);   // a > b ? a : b
+}
+static inline __m128i bm2_min_epi8_sse(__m128i a, __m128i b) {
+    __m128i c = _mm_cmpgt_epi8(a, b);
+    return _mm_blendv_epi8(a, b, c);   // a > b ? b : a
+}
+#endif
+
 void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           uint8_t nrow,
@@ -4617,7 +4630,18 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     __m128i max_ie128 = zero128;
     __m128i ff128     = _mm_set1_epi8(0xFF);
         
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+    // [s2] tailp 初值取「i = -1 行」的对角值 = min(qlen, myband+1) + 1，
+    //      第一行减 1 后正好是 min(qlen, myband+1)；qlen<=127 且 myband<=124 时上界 126，不溢出 int8。
+    //      head[]/tail[] 两个数组在本函数内只写不读（已 grep 确认），哨兵值落进去无副作用。
+    __m128i tail128 = _mm_min_epu8(qlen128, _mm_add_epi8(myband128, one128));
+    tail128 = _mm_add_epi8(tail128, one128);
+    //      headp 初值同理取「i = -1 行」= head_abs(-1) - (-1) = 0 + 1 = 1，
+    //      第一行减 1 后正好是 0（head_abs(0) = max(0, -myband) = 0）。
+    __m128i head128 = one128;
+#else
     __m128i tail128 = qlen128, head128 = zero128;
+#endif
     _mm_store_si128((__m128i *) head, head128);
     _mm_store_si128((__m128i *) tail, tail128);
 
@@ -4672,6 +4696,20 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
 #endif
         
         // Banding
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        // [s2] 对角坐标：headp = head_abs - i，tailp = tail_abs - i，pj = j - i
+        __m128i i128 = _mm_set1_epi8((int8_t)i);
+        __m128i qlenm128 = _mm_sub_epi8(qlen128, i128);           // qlen - i
+        __m128i mybandp1_128 = _mm_add_epi8(myband128, one128);    // myband + 1
+        __m128i negmb128 = _mm_sub_epi8(zero128, myband128);       // -myband
+        __m128i phead128 = head128, ptail128 = tail128;            // 上一行对角值，供 exit 判定
+        head128 = _mm_sub_epi8(head128, one128);
+        head128 = bm2_max_epi8_sse(head128, negmb128);             // max(headp-1, -myband)
+        tail128 = _mm_sub_epi8(tail128, one128);
+        tail128 = bm2_min_epi8_sse(tail128, mybandp1_128);         // min(tailp-1, myband+1)
+        tail128 = bm2_min_epi8_sse(tail128, qlenm128);             // min(., qlen-i)
+        __m128i pjwalk128 = _mm_set1_epi8((int8_t)(beg - i));
+#else
         __m128i i128, cache128;
         __m128i phead128 = head128, ptail128 = tail128;
         i128 = _mm_set1_epi8(i);
@@ -4680,6 +4718,7 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         cache128 = _mm_add_epi8(i1_128, myband128);
         tail128 = _mm_min_epu8(tail128, cache128);
         tail128 = _mm_min_epu8(tail128, qlen128);
+#endif
 
         // NEW, trimming.
         __m128i cmph = _mm_cmpeq_epi8(head128, phead128);
@@ -4705,7 +4744,11 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
             __m128i h128 = _mm_load_si128((__m128i *)(H_h + l * (2 * SIMD_WIDTH8)));
             __m128i f128 = _mm_load_si128((__m128i *)(F + l * (2 * SIMD_WIDTH8)));
 
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+            __m128i pj128 = _mm_set1_epi8((int8_t)(l - i));
+#else
             __m128i pj128 = _mm_set1_epi8(l);
+#endif
             __m128i cmp1 = _mm_cmpgt_epi8(head128, pj128);
 #if defined(KUNPENG_ARM64) && defined(__aarch64__)
             if (vmaxvq_u8(cmp1.vect_u8) == 0) break;
@@ -4739,7 +4782,11 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         tim1 = __rdtsc();
 #endif
         
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        pjwalk128 = _mm_set1_epi8((int8_t)(beg - i));
+#else
         j128 = _mm_set1_epi8(beg);
+#endif
         for(j = beg; j < end; j++)
         {
             __m128i f11, f21, s2;
@@ -4748,8 +4795,13 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
 
             s2 = _mm_load_si128((__m128i *)(seq2SoA + (j) * SIMD_WIDTH8));
             
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+            __m128i pj128 = pjwalk128;
+            pjwalk128 = _mm_add_epi8(pjwalk128, one128);
+#else
             __m128i pj128 = j128;
             j128 = _mm_add_epi8(j128, one128);
+#endif
 
             MAIN_CODE8(s10, s2, h00, h11, e11, f11, f21, zero128,
                        maxScore128, e_ins128, oe_ins128,
@@ -4770,9 +4822,19 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
             __m128i cmpA = _mm_cmpgt_epi8(maxRS1, bmaxRS);                  
             __m128i cmpB =_mm_cmpeq_epi8(maxRS1, h11);                  
             cmpA = _mm_or_si128(cmpA, cmpB);
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+            cmp1 = _mm_cmpgt_epi8(pjwalk128, tail128);
+#else
             cmp1 = _mm_cmpgt_epi8(j128, tail128);
+#endif
             cmp1 = _mm_or_si128(cmp1, cmp2);
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+            // [s2] y 仍存绝对列：多付一条 vadd，换 ZSCORE8/max_off/输出段一行不改；
+            //      若这条 vadd 吃掉 >1% 性能，再评估是否把 y 也搬到对角域（属 s4 的账）
+            cmpA = _mm_blendv_epi8(y1_128, _mm_add_epi8(pjwalk128, i128), cmpA);
+#else
             cmpA = _mm_blendv_epi8(y1_128, j128, cmpA);
+#endif
             y1_128 = _mm_blendv_epi8(cmpA, y1_128, cmp1);
             maxRS1 = _mm_blendv_epi8(maxRS1, bmaxRS, cmp1);                     
 
@@ -4784,7 +4846,11 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
             // gscore calculations
             if (j >= minq)
             {
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+                __m128i cmp = _mm_cmpeq_epi8(pjwalk128, qlenm128);
+#else
                 __m128i cmp = _mm_cmpeq_epi8(j128, qlen128);
+#endif
                 //__m128i max_gh = _mm_max_epi8(gscore, h11);      //epi8 not present, modif
                 __m128i cmp_gh = _mm_cmpgt_epi8(gscore, h11);
                 __m128i tmp128_1 = _mm_blendv_epi8(i1_128, max_ie128, cmp_gh);
@@ -4796,14 +4862,23 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                 max_gh = _mm_blendv_epi8(gscore, max_gh, exit0);
                 max_gh = _mm_blendv_epi8(gscore, max_gh, cmp);              
             
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+                cmp = _mm_cmpgt_epi8(pjwalk128, tail128);
+#else
                 cmp = _mm_cmpgt_epi8(j128, tail128); 
+#endif
                 max_gh = _mm_blendv_epi8(max_gh, gscore, cmp);
                 max_ie128 = _mm_blendv_epi8(tmp128_1, max_ie128, cmp);
                 gscore = max_gh;
             }
         }
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        __m128i cmp1 = _mm_cmpgt_epi8(head128, pjwalk128);
+        __m128i cmp2 = _mm_cmpgt_epi8(pjwalk128, tail128);
+#else
         __m128i cmp1 = _mm_cmpgt_epi8(head128, j128);
         __m128i cmp2 = _mm_cmpgt_epi8(j128, tail128);
+#endif
         cmp1 = _mm_or_si128(cmp1, cmp2);
         h10 = _mm_blendv_epi8(h10, zero128, cmp1);
             
@@ -4891,7 +4966,12 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         __m128i tmpb = ff128;
 
         __m128i exit1 = _mm_xor_si128(exit0, ff128);
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        // [s2] l 也必须搬到对角域，否则与 head/tail 混域
+        __m128i l128 = _mm_set1_epi8((int8_t)(beg - i));
+#else
         __m128i l128 = _mm_set1_epi8(beg);
+#endif
         
         for (l = beg; l < end; l++)
         {
@@ -4921,7 +5001,11 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         __m128i  index128 = tail128;
         tmpb = ff128;
 
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        l128 = _mm_set1_epi8((int8_t)(end - i));
+#else
         l128 = _mm_set1_epi8(end);
+#endif
         for (l = end; l >= beg; l--)
         {
             __m128i f128 = _mm_load_si128((__m128i *)(F + l * (2 * SIMD_WIDTH8)));
@@ -4947,7 +5031,12 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
             tmpb = tmp;
         }
         index128 = _mm_add_epi8(index128, two128);
+        // [s2] 对角域里 index/tail 都可为负，必须用有符号 min
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        tail128 = bm2_min_epi8_sse(index128, qlenm128);
+#else
         tail128 = _mm_min_epu8(index128, qlen128);   // epi8 not present, modif
+#endif
         
 #if RDT
         prof[DP2][0] += __rdtsc() - tim1;
