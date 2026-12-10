@@ -3821,6 +3821,33 @@ void BandedPairWiseSW::smithWatermanBatchWrapper16(SeqPair *pairArray,
     return;
 }
 
+#ifndef PROBE_WORK
+#define PROBE_WORK 0
+#endif
+
+#if PROBE_WORK
+/* P2 探针：统计 128 位内核「实际干了多少活」——调用次数、行数、被扫的列数（格子数）。
+   与 NEON 树同一份探针，用于判断 t=1 的 +37.5% 是「每格更慢」还是「扫的格子更多」。
+   默认不编译，对生成代码零影响。 */
+#include <stdio.h>
+static unsigned long long g_pw[2][4];
+static void bm2_probe_work_dump(void) __attribute__((destructor));
+static void bm2_probe_work_dump(void)
+{
+    for (int k = 0; k < 2; k++) {
+        if (!g_pw[k][0]) continue;
+        fprintf(stderr, "[P2] sw128_%s calls=%llu rows=%llu cols=%llu cols/row=%.2f\n",
+                k ? "8" : "16", g_pw[k][0], g_pw[k][1], g_pw[k][2],
+                g_pw[k][1] ? (double)g_pw[k][2] / (double)g_pw[k][1] : 0.0);
+    }
+}
+#define PW_CALL(k)      (g_pw[k][0]++)
+#define PW_ROW(k, n)    (g_pw[k][1]++, g_pw[k][2] += (unsigned long long)(n))
+#else
+#define PW_CALL(k)      ((void)0)
+#define PW_ROW(k, n)    ((void)0)
+#endif
+
 void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
                                            uint16_t seq2SoA[],
                                            uint16_t nrow,
@@ -3849,6 +3876,7 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
     int16_t *H_v = H16__ + tid * SIMD_WIDTH16 * MAX_SEQ_LEN16;
 
     int16_t i, j;
+    PW_CALL(0);
 
     uint16_t tlen[SIMD_WIDTH16];
     uint16_t tail[SIMD_WIDTH16] __attribute((aligned(64)));
@@ -3911,6 +3939,7 @@ void BandedPairWiseSW::smithWaterman128_16(uint16_t seq1SoA[],
         if (beg < i - w) beg = i - w;
         if (end > i + w + 1) end = i + w + 1;
         if (end > ncol) end = ncol;
+        PW_ROW(0, end - beg);
 
         h10 = zero128;
         if (beg == 0)
@@ -4595,6 +4624,7 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     int8_t  *H_v = H8__ + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
 
     int8_t i, j;
+    PW_CALL(1);
 
     uint8_t tlen[SIMD_WIDTH8];
     uint8_t tail[SIMD_WIDTH8] __attribute((aligned(64)));
@@ -4656,6 +4686,7 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         if (beg < i - w) beg = i - w;
         if (end > i + w + 1) end = i + w + 1;
         if (end > ncol) end = ncol;
+        PW_ROW(1, end - beg);
 
         h10 = zero128;
         if (beg == 0)
