@@ -4567,6 +4567,19 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     return;
 }
 
+/* ---------------------------------------------------------------------------
+   函数级 inline 策略（仅本函数）：把 _mm_blendv_epi8 从 noinline 调用改成
+   内联的 vbslq_u8（单条 bit 指令）。
+   作用域仅限 smithWaterman128_8 的函数体；smithWaterman128_16 与它同处一个
+   翻译单元，但宏在函数结束后立刻 pop，16 位内核仍是原来的 noinline 路径
+   （那条路有 +54% 回退的实测记录，不能动）。
+   x86 侧完全没有这段：_mm_blendv_epi8 在 x86 是真正的 intrinsic，不是宏。
+--------------------------------------------------------------------------- */
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#pragma push_macro("_mm_blendv_epi8")
+#undef _mm_blendv_epi8
+#define _mm_blendv_epi8(a, b, mask) _mm_blendv_epi8_inline8(a, b, mask)
+#endif
 void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
                                           uint8_t nrow,
@@ -4988,5 +5001,8 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     
     return;
 }
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#pragma pop_macro("_mm_blendv_epi8")
+#endif
 
 #endif

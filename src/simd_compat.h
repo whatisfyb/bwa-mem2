@@ -112,6 +112,27 @@ extern "C" int _movemask_epi8_neon(uint8x16_t a);
 })
 
 /*
+ * _mm_blendv_epi8_inline8: fully inlined 8-bit blendv, 单条 NEON `bit` 指令。
+ *
+ * 与 _blendv_epi8_neon()（avx2ki_noinline.c）的实现**逐位相同**：
+ *      _blendv_epi8_neon(a,b,mask) == vbslq_u8(mask, b, a)
+ * 区别只在于这里不产生函数调用边界（没有 bl、没有 AAPCS64 向量寄存器保存）。
+ *
+ * 仅供 smithWaterman128_8 使用：bandedSWA.cpp 在那个函数体外用
+ * #pragma push_macro/pop_macro 把 _mm_blendv_epi8 临时重定向到本宏，
+ * smithWaterman128_16 与其它所有调用点完全不受影响。
+ *
+ * 为什么不能全局打开：曾实测 always_inline 让 smithWaterman128_16 从
+ * 2780 B 涨到 7356 B、端到端 +54% 回退（见 avx2ki_inline.h 注释）。
+ * 8 位内核的寄存器压力不同，需要单独量，这正是本次实验的目的。
+ */
+#define _mm_blendv_epi8_inline8(a, b, mask) __extension__({ \
+    __m128i _r; \
+    _r.vect_u8 = vbslq_u8((mask).vect_u8, (b).vect_u8, (a).vect_u8); \
+    _r; \
+})
+
+/*
  * _mm_movemask_epi8 macro override: INLINE expansion using NEON intrinsics.
  *
  * Previous approach (_movemask_epi8_neon function call) eliminated fmov overhead
