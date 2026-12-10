@@ -4649,6 +4649,21 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
 
     __m128i mlen128 = _mm_add_epi8(qlen128, myband128);
     mlen128 = _mm_min_epu8(mlen128, tlen128);
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+    // [s2b-2a] 绝对长度量的 int16 副本。mlen = min(qlen + myband, tlen) 是「行号上界」，
+    //  s4 之后可达 1088，int8 里装不下；这里按 lane 用标量算一份 int16，供退出判定使用。
+    int32_t mlen16[SIMD_WIDTH8];
+    int     need_wide = 0;
+    for (int l = 0; l < SIMD_WIDTH8; l++) {
+        int32_t m = qlen[l] + myband[l];
+        if (m > tlen[l]) m = tlen[l];
+        mlen16[l] = m;
+        if (m > 127 || m < -128) need_wide = 1;   // 只有在长度超出 int8 时才走宽路径
+    }
+    int16x8_t mlo = vld1q_s16((const int16_t *)&mlen16[0]);
+    int16x8_t mhi = vld1q_s16((const int16_t *)&mlen16[8]);
+#endif
+
     
     __m128i hval = _mm_load_si128((__m128i *)(H_v));
     __mmask16 dmask = 0xFFFF;
@@ -4771,7 +4786,23 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         prof[DP3][0] += __rdtsc() - tim1;
 #endif
 
+#if defined(KUNPENG_ARM64) && defined(__aarch64__)
+        __m128i cmpim;
+        if (__builtin_expect(need_wide, 0)) {
+            // 宽路径：i+1 > mlen 逐 lane 在 int16 上比，再把 16 位掩码窄化成 int8 掩码。
+            // 窄化用截断（movn），0xFFFF -> 0xFF、0 -> 0x00，与 _mm_cmpgt_epi8 的产出同形。
+            int16x8_t iv = vdupq_n_s16((int16_t)(i + 1));
+            uint16x8_t g1 = vcgtq_s16(iv, mlo);
+            uint16x8_t g2 = vcgtq_s16(iv, mhi);
+            cmpim.vect_s8 = vcombine_s8(vmovn_s16(vreinterpretq_s16_u16(g1)),
+                                        vmovn_s16(vreinterpretq_s16_u16(g2)));
+        } else {
+            cmpim = _mm_cmpgt_epi8(i1_128, mlen128);
+        }
+#else
         __m128i cmpim = _mm_cmpgt_epi8(i1_128, mlen128);
+#endif
+
         __m128i cmpht = _mm_cmpeq_epi8(tail128, head128);
         cmpim = _mm_or_si128(cmpim, cmpht);
         // NEW
