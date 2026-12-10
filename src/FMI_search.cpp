@@ -200,18 +200,22 @@ int FMI_search::build_fm_index(const char *ref_file_name, char *binary_seq, int6
     for(i = ref_seq_len; i < ref_seq_len_aligned; i++)
         bwt[i] = DUMMY_CHAR;
 
+    // [idxmem-B] binary_seq 只被上面这个 BWT 构建循环用过（binary_seq[sa_bwt[i]-1]），
+    // 之后的 cp_occ 构建与 SA 压缩都不再引用它。调用方 build_index() 已把所有权交给
+    // 本函数（它不再 _mm_free），故在此提前释放：峰值下降一个 pac_len（约 0.83 GiB）。
+    // 不影响任何写出的字节。
+    _mm_free(binary_seq);
+
 
     printf("CP_SHIFT = %d, CP_MASK = %d\n", CP_SHIFT, CP_MASK);
     printf("sizeof CP_OCC = %ld\n", sizeof(CP_OCC));
     fflush(stdout);
     // create checkpointed occ
     int64_t cp_occ_size = (ref_seq_len >> CP_SHIFT) + 1;
-    CP_OCC *cp_occ = NULL;
-
-    size = cp_occ_size * sizeof(CP_OCC);
-    cp_occ = (CP_OCC *)_mm_malloc(size, 64);
-    assert_not_null(cp_occ, size, index_alloc);
-    memset(cp_occ, 0, cp_occ_size * sizeof(CP_OCC));
+    // [idxmem-C] cp_occ 不再整体缓存：i 单调递增、CP 块连续，算出一块就顺序写出，
+    // 峰值下降 cp_occ_size * sizeof(CP_OCC)（约 0.83 GiB）。
+    // 写出的记录条数、次序与内容都与"先填满数组再一次性写出"完全一致。
+    int64_t cp_occ_written = 0;
     int64_t cp_count[16];
 
     memset(cp_count, 0, 16 * sizeof(int64_t));
@@ -245,12 +249,21 @@ int FMI_search::build_fm_index(const char *ref_file_name, char *binary_seq, int6
                 }
 			}
 
-            cp_occ[i >> CP_SHIFT] = cpo;
+            outstream.write((char *)&cpo, sizeof(CP_OCC));
+            cp_occ_written++;
         }
         cp_count[bwt[i]]++;
     }
-    outstream.write((char*)cp_occ, cp_occ_size * sizeof(CP_OCC));
-    _mm_free(cp_occ);
+    // [idxmem-C] 旧实现把整个数组写出（含 memset 出来的尾部零记录）。ref_seq_len 恰为
+    // CP_BLOCK_SIZE 整数倍时，最后一条记录不会进入上面的循环，这里显式补零，保证写出
+    // 的字节序列与旧实现逐字节相同。
+    while (cp_occ_written < cp_occ_size)
+    {
+        CP_OCC zero;
+        memset(&zero, 0, sizeof(CP_OCC));
+        outstream.write((char *)&zero, sizeof(CP_OCC));
+        cp_occ_written++;
+    }
     _mm_free(bwt);
 
     #if SA_COMPRESSION  
@@ -374,9 +387,15 @@ int FMI_search::build_index() {
     fprintf(stderr, "build suffix-array ticks = %llu\n", __rdtsc() - startTick);
     startTick = __rdtsc();
 
+	// [idxmem-A] build_fm_index() 只使用 binary_ref_seq / suffix_array，reference_seq
+	// 在上一行 saisxx() 返回后就不再被任何代码引用。std::string::clear() 不归还容量，
+	// 这里用 swap 与临时空串交换，真正把这块内存还给系统：建索引峰值下降一个 pac_len
+	// （本机 chr1+chr3 约 0.83 GiB）。不触碰任何写出的索引字节。
+	std::string().swap(reference_seq);
 	build_fm_index(prefix, binary_ref_seq, pac_len, suffix_array, count);
     fprintf(stderr, "build fm-index ticks = %llu\n", __rdtsc() - startTick);
-    _mm_free(binary_ref_seq);
+    // [idxmem-B] binary_ref_seq 的所有权已转移给 build_fm_index()，由它在 BWT 循环后
+	// 释放；此处不能再 _mm_free，否则 double free。
     _mm_free(suffix_array);
     return 0;
 }
