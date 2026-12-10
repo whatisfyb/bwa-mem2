@@ -90,6 +90,10 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 
 #define MAX_LINE_LEN 256
 #define MAX_SEQ_LEN8 128
+// u8-1088 (s1): 8-bit kernel score capacity, kept SEPARATE from MAX_SEQ_LEN8
+// so the length domain can grow later without changing the score domain.
+// NOT wired into any dispatch criterion yet -- see s4.
+#define MAX_SCORE8 255
 #define MAX_SEQ_LEN16 32768
 #define MATRIX_MIN_CUTOFF 0
 #define LOW_INIT_VALUE -128

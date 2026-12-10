@@ -4590,9 +4590,9 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     __m128i e_ins128    = _mm_set1_epi8(this->e_ins);
     __m128i oe_ins128   = _mm_set1_epi8(this->o_ins + this->e_ins);
 
-    int8_t  *F   = FH8_ + tid * 2 * SIMD_WIDTH8 * MAX_SEQ_LEN8;
-    int8_t  *H_h = FH8_ + tid * 2 * SIMD_WIDTH8 * MAX_SEQ_LEN8 + SIMD_WIDTH8;
-    int8_t  *H_v = H8__ + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
+    uint8_t *F   = reinterpret_cast<uint8_t *>(FH8_) + tid * 2 * SIMD_WIDTH8 * MAX_SEQ_LEN8;
+    uint8_t *H_h = reinterpret_cast<uint8_t *>(FH8_) + tid * 2 * SIMD_WIDTH8 * MAX_SEQ_LEN8 + SIMD_WIDTH8;
+    uint8_t *H_v = reinterpret_cast<uint8_t *>(H8__) + tid * SIMD_WIDTH8 * MAX_SEQ_LEN8;
 
     int8_t i, j;
 
