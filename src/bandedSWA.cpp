@@ -4634,7 +4634,9 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     // [s2] tailp 初值取「i = -1 行」的对角值 = min(qlen, myband+1) + 1，
     //      第一行减 1 后正好是 min(qlen, myband+1)；qlen<=127 且 myband<=124 时上界 126，不溢出 int8。
     //      head[]/tail[] 两个数组在本函数内只写不读（已 grep 确认），哨兵值落进去无副作用。
-    __m128i tail128 = _mm_min_epu8(qlen128, _mm_add_epi8(myband128, one128));
+    //      qlen 与 myband+1 都非负，epu8 与 epi8 结果同值；这里用 signed 版是为了让
+    //      「ARM 分支内位置量一律有符号」这条审计规则没有例外，别再留一个 epu8 让人怀疑。
+    __m128i tail128 = bm2_min_epi8_sse(qlen128, _mm_add_epi8(myband128, one128));
     tail128 = _mm_add_epi8(tail128, one128);
     //      headp 初值同理取「i = -1 行」= head_abs(-1) - (-1) = 0 + 1 = 1，
     //      第一行减 1 后正好是 0（head_abs(0) = max(0, -myband) = 0）。
