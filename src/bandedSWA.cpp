@@ -4567,18 +4567,6 @@ void BandedPairWiseSW::smithWatermanBatchWrapper8(SeqPair *pairArray,
     return;
 }
 
-#if defined(KUNPENG_ARM64) && defined(__aarch64__)
-// [s2] KSL 的 avx2neon 层没有 _mm_max_epi8/_mm_min_epi8（文件里 4788 行那句注释就是证据），
-//      对角域的值可为负，必须用有符号语义，这里用 cmpgt + blendv 精确拼出来。
-static inline __m128i bm2_max_epi8_sse(__m128i a, __m128i b) {
-    __m128i c = _mm_cmpgt_epi8(a, b);
-    return _mm_blendv_epi8(b, a, c);   // a > b ? a : b
-}
-static inline __m128i bm2_min_epi8_sse(__m128i a, __m128i b) {
-    __m128i c = _mm_cmpgt_epi8(a, b);
-    return _mm_blendv_epi8(a, b, c);   // a > b ? b : a
-}
-#endif
 
 void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
                                           uint8_t seq2SoA[],
@@ -4634,9 +4622,12 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
     // [s2] tailp 初值取「i = -1 行」的对角值 = min(qlen, myband+1) + 1，
     //      第一行减 1 后正好是 min(qlen, myband+1)；qlen<=127 且 myband<=124 时上界 126，不溢出 int8。
     //      head[]/tail[] 两个数组在本函数内只写不读（已 grep 确认），哨兵值落进去无副作用。
-    //      qlen 与 myband+1 都非负，epu8 与 epi8 结果同值；这里用 signed 版是为了让
-    //      「ARM 分支内位置量一律有符号」这条审计规则没有例外，别再留一个 epu8 让人怀疑。
-    __m128i tail128 = bm2_min_epi8_sse(qlen128, _mm_add_epi8(myband128, one128));
+    //      qlen 与 myband+1 都非负，epu8 与 epi8 结果同值；这里仍用有符号版，是为了让
+    //      「ARM 分支内位置量一律有符号」这条审计规则没有例外。
+    //      _mm_min_epi8 在 KSL 里是真实存在的符号（libavx2neon.so 的 T _mm_min_epi8、
+    //      avx.h:420 的声明），SSE2 基线没有 pminsb 不等于 KSL 没有。
+
+    __m128i tail128 = _mm_min_epi8(qlen128, _mm_add_epi8(myband128, one128));
     tail128 = _mm_add_epi8(tail128, one128);
     //      headp 初值同理取「i = -1 行」= head_abs(-1) - (-1) = 0 + 1 = 1，
     //      第一行减 1 后正好是 0（head_abs(0) = max(0, -myband) = 0）。
@@ -4721,10 +4712,10 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         __m128i negmb128 = _mm_sub_epi8(zero128, myband128);       // -myband
         __m128i phead128 = head128, ptail128 = tail128;            // 上一行对角值，供 exit 判定
         head128 = _mm_sub_epi8(head128, one128);
-        head128 = bm2_max_epi8_sse(head128, negmb128);             // max(headp-1, -myband)
+        head128 = _mm_max_epi8(head128, negmb128);             // max(headp-1, -myband)
         tail128 = _mm_sub_epi8(tail128, one128);
-        tail128 = bm2_min_epi8_sse(tail128, mybandp1_128);         // min(tailp-1, myband+1)
-        tail128 = bm2_min_epi8_sse(tail128, qlenm128);             // min(., qlen-i)
+        tail128 = _mm_min_epi8(tail128, mybandp1_128);         // min(tailp-1, myband+1)
+        tail128 = _mm_min_epi8(tail128, qlenm128);             // min(., qlen-i)
         __m128i pjwalk128 = _mm_set1_epi8((int8_t)(beg - i));
 #else
         __m128i i128, cache128;
@@ -4884,7 +4875,7 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
 #else
                 __m128i cmp = _mm_cmpeq_epi8(j128, qlen128);
 #endif
-                //__m128i max_gh = _mm_max_epi8(gscore, h11);      //epi8 not present, modif
+                //__m128i max_gh = _mm_max_epi8(gscore, h11);   // SSE2 基线无 pmaxsb；KSL 有 _mm_max_epi8（avx.h:417），此处可启用
                 __m128i cmp_gh = _mm_cmpgt_epi8(gscore, h11);
                 __m128i tmp128_1 = _mm_blendv_epi8(i1_128, max_ie128, cmp_gh);
                 __m128i max_gh = _mm_blendv_epi8(h11, gscore, cmp_gh);
@@ -5066,7 +5057,7 @@ void BandedPairWiseSW::smithWaterman128_8(uint8_t seq1SoA[],
         index128 = _mm_add_epi8(index128, two128);
         // [s2] 对角域里 index/tail 都可为负，必须用有符号 min
 #if defined(KUNPENG_ARM64) && defined(__aarch64__)
-        tail128 = bm2_min_epi8_sse(index128, qlenm128);
+        tail128 = _mm_min_epi8(index128, qlenm128);
 #else
         tail128 = _mm_min_epu8(index128, qlen128);   // epi8 not present, modif
 #endif
