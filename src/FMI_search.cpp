@@ -32,6 +32,9 @@ Authors: Sanchit Misra <sanchit.misra@intel.com>; Vasimuddin Md <vasimuddin.md@i
 #include "FMI_search.h"
 #include "memcpy_bwamem.h"
 #include "profiling.h"
+#ifdef KUNPENG_ARM64
+#include <arm_neon.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -1310,10 +1313,67 @@ SMEM FMI_search::backwardExt(SMEM smem, uint8_t a)
 // 单碱基后向扩展：只计算碱基a及序号>a的occ，减少cp_occ随机访问次数
 // 原始backwardExt: 8次occ访问（4碱基×2端点）
 // backwardExt_single: a=3→2次, a=2→4次, a=1→6次, a=0→8次, 平均5次（省37.5%）
+#ifdef KUNPENG_ARM64
+/*
+ * 一次装入同一 checkpoint 的 4 个 one_hot 字（32 字节，在 cp_occ[id] 内连续），
+ * 用 vcntq_u8 + 三级 vpaddlq 一次得到 4 个 64 位 lane 的 popcount。
+ * 归约后：第一个寄存器的两个 lane 对应碱基 0/1，第二个对应 2/3。
+ * 注意不能把相邻 lane 再相加——那样会把两个碱基的计数混在一起。
+ */
+static inline void occ4_popcount_neon(const uint64_t *one_hot, uint64_t mask, uint64_t out[4])
+{
+    uint64x2_t m   = vdupq_n_u64(mask);
+    uint64x2_t v01 = vld1q_u64(one_hot);
+    uint64x2_t v23 = vld1q_u64(one_hot + 2);
+    uint8x16_t c01 = vcntq_u8(vreinterpretq_u8_u64(vandq_u64(v01, m)));
+    uint8x16_t c23 = vcntq_u8(vreinterpretq_u8_u64(vandq_u64(v23, m)));
+    uint64x2_t r01 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(c01)));
+    uint64x2_t r23 = vpaddlq_u32(vpaddlq_u16(vpaddlq_u8(c23)));
+    out[0] = vgetq_lane_u64(r01, 0);
+    out[1] = vgetq_lane_u64(r01, 1);
+    out[2] = vgetq_lane_u64(r23, 0);
+    out[3] = vgetq_lane_u64(r23, 1);
+}
+#endif
+
 SMEM FMI_search::backwardExt_single(SMEM smem, uint8_t a)
 {
     int64_t sp = (int64_t)(smem.k);
     int64_t ep = (int64_t)(smem.k) + (int64_t)(smem.s);
+#ifdef KUNPENG_ARM64
+    /*
+     * NEON 路径：原实现对每个 b>a 都重新读一次 cp_occ[sp]/cp_occ[ep] 并做一次标量
+     * popcount（a=0 时共 8 次、同一个结构体被反复取指）。这里每个端点只读一次
+     * 结构体、一次算出 4 路 popcount，再按 b>a 累加出 l_a，结果与标量版逐位相同。
+     */
+    int64_t occ_sp4[4], occ_ep4[4];
+    {
+        const CP_OCC *o = &cp_occ[sp >> CP_SHIFT];
+        uint64_t pop[4];
+        occ4_popcount_neon(o->one_hot_bwt_str, one_hot_mask_array[sp & CP_MASK], pop);
+        for (int b = 0; b < 4; ++b) occ_sp4[b] = o->cp_count[b] + (int64_t)pop[b];
+    }
+    {
+        const CP_OCC *o = &cp_occ[ep >> CP_SHIFT];
+        uint64_t pop[4];
+        occ4_popcount_neon(o->one_hot_bwt_str, one_hot_mask_array[ep & CP_MASK], pop);
+        for (int b = 0; b < 4; ++b) occ_ep4[b] = o->cp_count[b] + (int64_t)pop[b];
+    }
+
+    int64_t k_a = count[a] + occ_sp4[a];
+    int64_t s_a = occ_ep4[a] - occ_sp4[a];
+
+    int64_t sentinel_offset = 0;
+    if ((smem.k <= sentinel_index) && ((smem.k + smem.s) > sentinel_index)) sentinel_offset = 1;
+
+    int64_t l_a = smem.l + sentinel_offset;
+    for (int b = 3; b > (int)a; --b) l_a += occ_ep4[b] - occ_sp4[b];
+
+    smem.k = k_a;
+    smem.l = l_a;
+    smem.s = s_a;
+    return smem;
+#else
 
     // 计算目标碱基a的k和s
     int64_t occ_sp_a, occ_ep_a;
@@ -1491,6 +1551,7 @@ SMEM FMI_search::backwardExt_single(SMEM smem, uint8_t a)
     smem.l = l_a;
     smem.s = s_a;
     return smem;
+#endif
 }
 
 int64_t FMI_search::get_sa_entry(int64_t pos)
